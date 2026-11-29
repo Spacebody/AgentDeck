@@ -199,10 +199,10 @@ public struct AgentDeckRootView: View {
 
     @State private var navigation = UsageNavigation()
     private var tab: String { navigation.tab }
-    @State private var scopedDays = 30
+    @State private var scopedDays = AnalyticsPeriod.month
     @State private var scopedFixture: AnalyticsSnapshot?
     @State private var originViewport: CGFloat?
-    @State private var analyticsDays = 7
+    @State private var analyticsDays = AnalyticsPeriod.week
     @State private var analyticsRefresh = 0
     @State private var showSettings = false
     @State private var settingsPage: SettingsPage = .main
@@ -243,7 +243,7 @@ public struct AgentDeckRootView: View {
             .environment(\.minimalMode, minimal)
             .environment(\.samplingStore, previewMode ? nil : store)
             .environment(\.openAnalytics, { destination, fixture in
-                scopedDays = 30
+                scopedDays = .month
                 scopedFixture = fixture
                 navigation.open(destination)
             })
@@ -476,7 +476,7 @@ public struct AgentDeckRootView: View {
                             Text(destination.scopeLabel + " · " + destination.title)
                                 .font(.headline).lineLimit(2).textSelection(.enabled)
                             AnalyticsDashboard(agents: destination.visibleAgents(in: usageAgents), scope: destination.scope,
-                                               fixture: scopedFixture, days: $scopedDays)
+                                               fixture: scopedFixture?.preview(for: scopedDays), days: $scopedDays)
                         }
                     }.id(destination)
                 }
@@ -524,7 +524,7 @@ public struct AgentDeckRootView: View {
                 onSelectQuota: { store.selectQuotaPage($0, notifyMenubar: true) },
                 onQuotaRotationPauseChange: { store.setQuotaRotationPaused($0) },
                 onFocusActive: focusActive, onFocusDone: focusDone,
-                onViewUsage: { analyticsDays = 1; navigation.select("usage") })
+                onViewUsage: { analyticsDays = .today; navigation.select("usage") })
         } else if tab == "sessions" {
             sessionsCard
         } else if tab == "projects" {
@@ -535,7 +535,7 @@ public struct AgentDeckRootView: View {
                          previewSessions: previewMode ? store.sessions : nil,
                          onOpen: focusActive, onResume: resume)
         } else if tab == "usage" {
-            AnalyticsDashboard(agents: usageAgents, fixture: previewMode ? (analyticsDays == 1 ? .todayPreview : .preview) : nil,
+            AnalyticsDashboard(agents: usageAgents, fixture: previewMode ? AnalyticsSnapshot.preview.preview(for: analyticsDays) : nil,
                                days: $analyticsDays, initialBasis: "recorded", initialMode: .trend)
         }
     }

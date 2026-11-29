@@ -20,7 +20,7 @@ struct AnalyticsDashboard: View {
     let agents: Set<String>
     var scope: AnalyticsScope = .all
     var fixture: AnalyticsSnapshot?
-    @Binding var days: Int
+    @Binding var days: AnalyticsPeriod
     @State private var dimension: String
     @State private var basis: String
     @State private var mode: AnalyticsMode
@@ -29,7 +29,7 @@ struct AnalyticsDashboard: View {
     @Environment(\.analyticsLive) private var live
 
     init(agents: Set<String>, scope: AnalyticsScope = .all, fixture: AnalyticsSnapshot? = nil,
-         days: Binding<Int>, initialBasis: String = "recorded", initialMode: AnalyticsMode = .trend) {
+         days: Binding<AnalyticsPeriod>, initialBasis: String = "recorded", initialMode: AnalyticsMode = .trend) {
         self.agents = agents; self.scope = scope; self.fixture = fixture; _days = days
         _dimension = State(initialValue: scope == .all ? "agent" : "model")
         _basis = State(initialValue: initialBasis)
@@ -37,10 +37,12 @@ struct AnalyticsDashboard: View {
     }
 
     var body: some View {
-        let query = AnalyticsQuery(days: days, agents: agents, dimension: dimension, basis: basis, scope: scope)
+        let query = AnalyticsQuery(days: days.days, agents: agents, dimension: dimension, basis: basis, scope: scope,
+                                   endingDayOffset: days == .yesterday ? -1 : 0)
         VStack(alignment: .leading, spacing: 14) {
             let period = AnalyticsSegments(title: L("analytics.period"), selected: $days, options: [
-                (1, L("analytics.today")), (7, L("analytics.days", ["n": "7"])), (30, L("analytics.days", ["n": "30"])),
+                (.today, L("analytics.today")), (.yesterday, L("analytics.yesterday")),
+                (.week, L("analytics.days", ["n": "7"])), (.month, L("analytics.days", ["n": "30"])),
             ])
             let basisPicker = PanelChoiceMenu(title: L("analytics." + basis), selected: basis,
                                               choices: ["recorded", "sampled"].map { .init(id: $0, title: L("analytics." + $0)) }) { basis = $0 }

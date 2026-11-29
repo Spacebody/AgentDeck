@@ -9,10 +9,19 @@ extension AnalyticsSnapshot {
         return Self(generation: "fixture:2", status: "ready", summary: [s], series: [], rows: [s], nextCursor: nil)
     }
 
-    static var preview: Self { recordedPreview(todayOnly: false) }
-    static var todayPreview: Self { recordedPreview(todayOnly: true) }
+    static var preview: Self { recordedPreview(dayIndex: nil) }
+    static var todayPreview: Self { recordedPreview(dayIndex: 6) }
+    static var yesterdayPreview: Self { recordedPreview(dayIndex: 5) }
 
-    private static func recordedPreview(todayOnly: Bool) -> Self {
+    func preview(for period: AnalyticsPeriod) -> Self {
+        switch period {
+        case .today: return .todayPreview
+        case .yesterday: return .yesterdayPreview
+        case .week, .month: return self
+        }
+    }
+
+    private static func recordedPreview(dayIndex: Int?) -> Self {
         func slice(_ key: String, _ count: Double, basis: String = "recorded", day: String? = nil) -> AnalyticsSlice {
             let metrics: [String: Double?] = [
                 "tokens_total": count, "output_tokens": count * 0.2,
@@ -30,10 +39,10 @@ extension AnalyticsSnapshot {
         fmt.locale = Locale(identifier: "en_US_POSIX"); fmt.dateFormat = "yyyy-MM-dd"
         let days = (0..<7).map { fmt.string(from: Calendar.current.date(byAdding: .day, value: $0 - 6, to: Date())!) }
         let daily = [12_000.0, 16_000, 14_500, 27_500, 19_000, 31_000, 26_000]
-        if todayOnly {
-            let day = slice("all", 26_000, day: days.last)
-            return Self(generation: "fixture:today", status: "ready", summary: [day], series: [day],
-                        rows: [slice("claude", 15_300), slice("codex", 8_600), slice("qoder", 2_100)], nextCursor: nil)
+        if let dayIndex {
+            let day = slice("all", daily[dayIndex], day: days[dayIndex])
+            return Self(generation: "fixture:day-\(dayIndex)", status: "ready", summary: [day], series: [day],
+                        rows: [slice("claude", daily[dayIndex] - 10_700), slice("codex", 8_600), slice("qoder", 2_100)], nextCursor: nil)
         }
         return Self(generation: "fixture:1", status: "ready",
                     summary: [slice("all", daily.reduce(0, +))],
@@ -56,7 +65,7 @@ extension PreviewRender {
                             rows: fixture.rows, nextCursor: nil)
         }
         return png(AnalyticsDashboard(agents: sampled ? ["antigravity"] : ["claude", "codex", "qoder"],
-                               fixture: fixture, days: .constant(noPerformance ? 1 : 7), initialBasis: sampled ? "sampled" : "recorded",
+                               fixture: fixture, days: .constant(noPerformance ? .today : .week), initialBasis: sampled ? "sampled" : "recorded",
                                initialMode: AnalyticsMode(rawValue: mode) ?? .trend)
             .padding(16).frame(width: 380).background(Color(hex: 0x17181a))
             .environment(\.colorScheme, .dark), scale: scale)

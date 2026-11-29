@@ -39,6 +39,18 @@ struct AnalyticsGroupFilter: Hashable {
     }
 }
 
+enum AnalyticsPeriod {
+    case today, yesterday, week, month
+
+    var days: Int {
+        switch self {
+        case .today, .yesterday: return 1
+        case .week: return 7
+        case .month: return 30
+        }
+    }
+}
+
 struct AnalyticsQuery: Hashable {
     let start: Int
     let end: Int
@@ -50,12 +62,17 @@ struct AnalyticsQuery: Hashable {
     private var groupFilters: [AnalyticsGroupFilter]
 
     init(days: Int, agents: Set<String>, dimension: String, basis: String, scope: AnalyticsScope,
-         now: Date = Date(), timezone: TimeZone = .current, groupFilter: AnalyticsGroupFilter? = nil) {
+         now: Date = Date(), timezone: TimeZone = .current, groupFilter: AnalyticsGroupFilter? = nil,
+         endingDayOffset: Int = 0) {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = timezone
         let today = calendar.startOfDay(for: now)
-        self.start = Int(calendar.date(byAdding: .day, value: 1 - days, to: today)!.timeIntervalSince1970)
-        self.end = Int(calendar.date(byAdding: .day, value: 1, to: today)!.timeIntervalSince1970)
+        func dayStart(_ offset: Int) -> Int {
+            let date = calendar.date(byAdding: .day, value: offset, to: today)!
+            return Int(calendar.startOfDay(for: date).timeIntervalSince1970)
+        }
+        self.start = dayStart(endingDayOffset + 1 - days)
+        self.end = dayStart(endingDayOffset + 1)
         self.timezone = timezone.identifier
         self.agents = agents.sorted()
         self.dimension = dimension

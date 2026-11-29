@@ -1,7 +1,7 @@
 {
-  "version": "4.1.0",
+  "version": "4.1.1",
   "url": "https://github.com/Spacebody/AgentDeck/releases/latest",
-  "dmg": "https://github.com/Spacebody/AgentDeck/releases/download/v4.1.0/AgentDeck-4.1.0.dmg",
-  "sha256": "da6c79b6325df4b2f6a844659ee147bb7016af73a6ff53a0301a343bb3968a8d",
+  "dmg": "https://github.com/Spacebody/AgentDeck/releases/download/v4.1.1/AgentDeck-4.1.1.dmg",
+  "sha256": "1cd9f1c819310d6a51cd5b4353bb5ad656fefa2be233b615649a0cd762d53ced",
   "notes_url": "https://github.com/Spacebody/AgentDeck/blob/main/CHANGELOG.md"
 }

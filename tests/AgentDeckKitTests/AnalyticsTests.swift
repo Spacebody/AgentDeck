@@ -22,6 +22,28 @@ private final class AnalyticsFixtureProtocol: URLProtocol {
 }
 
 final class AnalyticsTests: XCTestCase {
+    func testYesterdayBeforeMidnightDSTChange() throws {
+        let zone = try XCTUnwrap(TimeZone(identifier: "America/Sao_Paulo"))
+        let iso = ISO8601DateFormatter()
+        let query = AnalyticsQuery(days: 1, agents: ["codex"], dimension: "agent", basis: "recorded",
+                                   scope: .all, now: try XCTUnwrap(iso.date(from: "2018-11-04T12:00:00Z")),
+                                   timezone: zone, endingDayOffset: -1)
+        XCTAssertEqual(query.start, Int(try XCTUnwrap(iso.date(from: "2018-11-03T03:00:00Z")).timeIntervalSince1970))
+        XCTAssertEqual(query.end - query.start, 86400)
+    }
+    func testYesterdayEndsAtTodayAcrossDST() throws {
+        let zone = try XCTUnwrap(TimeZone(identifier: "America/Los_Angeles"))
+        for (date, hours) in [("2026-03-09T12:00:00Z", 23), ("2026-11-02T12:00:00Z", 25)] {
+            let now = try XCTUnwrap(ISO8601DateFormatter().date(from: date))
+            let yesterday = AnalyticsQuery(days: 1, agents: ["codex"], dimension: "agent", basis: "recorded",
+                                           scope: .all, now: now, timezone: zone, endingDayOffset: -1)
+            let today = AnalyticsQuery(days: 1, agents: ["codex"], dimension: "agent", basis: "recorded",
+                                       scope: .all, now: now, timezone: zone)
+            XCTAssertEqual(yesterday.end, today.start)
+            XCTAssertEqual(yesterday.end - yesterday.start, hours * 3600)
+            XCTAssertTrue(yesterday.isSingleCalendarDay)
+        }
+    }
     func testPerformanceShowsMeasuredZeroAndPartialButNotSampleCounters() {
         let slice = AnalyticsSlice(basis: "recorded", metrics: ["calls": 0, "ttft_samples": 0],
                                    quality: ["calls": "complete", "latency_ms": "partial", "ttft_samples": "complete"],
