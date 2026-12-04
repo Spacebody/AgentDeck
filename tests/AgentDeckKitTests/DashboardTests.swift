@@ -3,6 +3,15 @@ import SwiftUI
 @testable import AgentDeckKit
 
 final class DashboardTests: XCTestCase {
+    @MainActor func testAntigravityTrendUsesOneBasisPerVisibleRange() {
+        let hours = [HourBucket(ts: 0, c: 0, x: 0, q: nil, ag: 9, agRecorded: 40),
+                     HourBucket(ts: 3600, c: 0, x: 0, q: nil, ag: 12)]
+        let first = DashboardTrend.series(hourly: hours, agents: ["antigravity"], end: 23 * 3600)
+        XCTAssertEqual(Array(first[0].values.prefix(2)), [40, 0])
+        let next = DashboardTrend.series(hourly: hours, agents: ["antigravity"], end: 24 * 3600)
+        XCTAssertEqual(next[0].values[0], 12)
+        XCTAssertNil(next[0].values[1])
+    }
     @MainActor func testOverviewTrendSeparatesVisibleAgentsOnSameTimeAxis() {
         let end = 23.0 * 3600
         let hourly = [-1.0, 0, 60, end, end + 3600].map {

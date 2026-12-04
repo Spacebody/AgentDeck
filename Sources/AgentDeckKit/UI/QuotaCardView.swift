@@ -31,11 +31,14 @@ struct QuotaStatusInfo {
 
 /// 额度卡右上角只展示数据新鲜度/降级状态，不混入余额、额外用量等额度内容。
 func quotaStatusInfo(node: QuotaNode, now: Date = Date()) -> QuotaStatusInfo? {
-    if node.stale == true {
-        return QuotaStatusInfo(text: L("quota.stale"), stale: true)
+    if node.stale != true, node.displayWindows.contains(where: { $0.stale == true }) {
+        return QuotaStatusInfo(text: L("quota.someStale"), stale: true)
     }
     guard let sampledAt = node.sampledAt, let date = Fmt.parseISO(sampledAt) else {
-        return nil
+        return node.stale == true ? QuotaStatusInfo(text: L("quota.stale"), stale: true) : nil
+    }
+    if node.stale == true {
+        return QuotaStatusInfo(text: L("quota.stale") + " · " + Fmt.relative(date, now: now), stale: true)
     }
     let age = now.timeIntervalSince(date)
     if age > 2 * 3600 {
@@ -650,12 +653,13 @@ struct QuotaCardView: View {
                     IndexedQuotaWindow(id: $0, window: windows[$0])
                 }
                 multiWindowBody(main: main, rest: rest)
-            } else if (node.remainingAmounts ?? []).isEmpty {
+            } else if (node.remainingAmounts ?? []).isEmpty && (node.unavailableWindows ?? []).isEmpty {
                 Text(L("quota.noOther"))
                     .font(.system(size: compact ? 9 : 10.5)).foregroundStyle(Theme.ink3)
                     .padding(.vertical, compact ? 5 : 7)
             }
             QuotaAmountRows(amounts: node.remainingAmounts ?? [])
+            UnavailableQuotaRows(node: node)
         } else {
             // 错误/无额度态
             VStack(alignment: .leading, spacing: 3) {

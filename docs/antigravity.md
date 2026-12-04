@@ -1,9 +1,47 @@
 # Antigravity CLI usage (opt-in)
 
-Opening AgentDeck or showing the agent does not enable collection. Explicitly
+Opening AgentDeck or showing the agent does not enable collection. With a CLI
+that advertises the `usage` command, enable **设置 → Agent 管理 → Antigravity →
+通过 agy 自动刷新额度** to fetch official `agy usage --json` reports without
+an interactive session. This separate opt-in is off by default. Ordinary quota
+polls schedule at most one query per three minutes; manual refresh has a
+30-second minimum interval. Cache-only reads never launch a process. Only
+validated quota buckets are recorded, never the response text or token totals.
+Older CLI versions can still use the status-line receiver below.
+
+For interactive status-line collection, explicitly
 enable it from the Antigravity quota panel, or manually merge the entry below
 into `~/.gemini/antigravity-cli/settings.json` using the actual installed path.
 Desktop alone does not supply these measurements.
+
+## Desktop quota: feasibility assessment (not enabled)
+
+The running desktop app is a plausible independent source, not a substitute name
+for the CLI snapshot. [CodexBar's provider notes](https://github.com/steipete/CodexBar/blob/main/docs/antigravity.md)
+describe an authenticated local quota-summary call, but this is not a documented
+public integration contract. Desktop and IDE responses may differ in both
+window coverage and account identity. The inspected installation had no verified
+standalone quota snapshot. AgentDeck does not inspect session credentials or
+make these calls.
+
+Before considering an opt-in implementation:
+
+1. Offer a one-shot "Read desktop quota" action with explicit consent. Explain
+   which running app is queried and what is retained. Do not start an app or
+   CLI, access Keychain, or fall back to a remote host on failure.
+2. Require a supported, authenticated way to identify both the peer and the
+   account. If unavailable, stop; process presence, model availability and
+   identical percentages are not proof of account identity.
+3. Compare a measured bucket ID, used/remaining direction, percent and reset
+   time against the same account's official display near the same instant.
+   Validate wrong account, missing weekly window, reset, signed-out, timeout
+   and switched-account cases. Never infer 100% from a missing measurement.
+4. Persist only normalized windows, actual observation time and a scoped
+   account identifier. No credentials or raw server responses. Do not combine
+   desktop and CLI observations until account identity has been verified.
+
+This assessment is not permission for background polling. Enabling any
+desktop query requires a separate decision after these checks.
 
 ```json
 {
@@ -59,6 +97,6 @@ returning settings, paths, credentials or command text.
 
 **Packaging:** bundle `antigravity_usage.py` beside `agentdeckd.py` in
 `Contents/Resources/` before signing. No third-party Python packages are needed.
-The daemon calls `antigravity_usage.read_usage()` without starting the CLI.
+With automatic CLI refresh off, the daemon calls `antigravity_usage.read_usage()` without starting the CLI.
 It returns `quota` and up to 744 observed UTC hourly bins in `hourly`; no
 store returns `{"quota": {}, "hourly": []}` without creating files.

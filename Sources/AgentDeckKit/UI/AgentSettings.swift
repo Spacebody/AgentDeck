@@ -152,6 +152,19 @@ struct AgentManagerView: View {
                 ForEach(Array(AgentSettingsCatalog.all.enumerated()), id: \.element.id) { index, agent in
                     agentRow(agent)
                     windowPicker(agent)
+                    if agent.id == "antigravity" {
+                        HStack {
+                            Text(L("set.agCliRefresh"))
+                                .font(.system(size: 12)).foregroundStyle(Theme.ink2)
+                            Spacer()
+                            Toggle(L("set.agCliRefresh"), isOn: bool("antigravity_cli_refresh", fallback: false))
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                                .controlSize(.small)
+                                .tint(agent.brand.accent)
+                        }
+                        .padding(.bottom, 8)
+                    }
                     if editingColor == agent.id {
                         AgentPalette(initial: colorBinding(agent).wrappedValue.hexString,
                                      apply: { onSet(agent.colorKey, .string($0)); editingColor = nil },
@@ -255,11 +268,11 @@ struct AgentManagerView: View {
 
     private func colorControl(_ agent: AgentSettingDescriptor) -> some View {
         let custom = !(values[agent.colorKey]?.stringVal ?? "").isEmpty
-        return VStack(spacing: 5) {
-            Text(L("set.agentColor"))
-                .font(.system(size: 9.5, weight: .medium))
-                .foregroundStyle(Theme.ink3)
-            HStack(spacing: 5) {
+        return HStack(alignment: .bottom, spacing: 5) {
+            VStack(spacing: 5) {
+                Text(L("set.agentColor"))
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundStyle(Theme.ink3)
                 Button {
                     editingColor = editingColor == agent.id ? nil : agent.id
                 } label: {
@@ -272,24 +285,25 @@ struct AgentManagerView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("\(agent.name) \(L("set.agentColor"))")
                 .accessibilityIdentifier("agent-color-\(agent.id)")
-                Button {
-                    editingColor = nil
-                    onSet(agent.colorKey, .string(""))
-                } label: {
-                    Image(systemName: "arrow.counterclockwise")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(Theme.ink3)
-                        .frame(width: 20, height: 20)
-                        .background(Circle().fill(Color.white.opacity(0.06)))
-                }
-                .buttonStyle(.plain)
-                .disabled(!custom)
-                .opacity(custom ? 1 : 0)
-                .accessibilityHidden(!custom)
-                .help(L("set.resetAgentColor", ["agent": agent.name]))
             }
+            Button {
+                editingColor = nil
+                onSet(agent.colorKey, .string(""))
+            } label: {
+                Image(systemName: "arrow.counterclockwise")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(Theme.ink3)
+                    .frame(width: 20, height: 20)
+                    .background(Circle().fill(Color.white.opacity(0.06)))
+            }
+            .buttonStyle(.plain)
+            .frame(height: 28)
+            .disabled(!custom)
+            .opacity(custom ? 1 : 0)
+            .accessibilityHidden(!custom)
+            .help(L("set.resetAgentColor", ["agent": agent.name]))
         }
-        .frame(width: 58)
+        .frame(minWidth: 58)
     }
 
     private func bool(_ key: String, fallback: Bool) -> Binding<Bool> {

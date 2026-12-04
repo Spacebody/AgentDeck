@@ -355,7 +355,7 @@ public final class AppStore: ObservableObject {
             guard generation == backendGeneration else { return }
             guard let raw = reply["setup_state"] as? String, let state = AntigravitySamplingState(rawValue: raw),
                   let ok = reply["ok"] as? Bool,
-                  ok ? (state == .waiting || state == .ready) : (state == .conflict || state == .cliMissing)
+                  ok ? [.waiting, .expired, .ready].contains(state) : (state == .conflict || state == .cliMissing)
             else { throw APIError.noData }
             setupReplyBarrier = quotaGate.beginRequest()
             antigravitySetupReply = state

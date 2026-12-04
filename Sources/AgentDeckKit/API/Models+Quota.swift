@@ -159,6 +159,7 @@ struct QuotaNode: Decodable, Identifiable {
     let kind: String?           // claude="oauth"
     var setupState: String? = nil
     var remainingAmounts: [QuotaAmount]? = nil
+    var unavailableWindows: [UnavailableQuotaWindow]? = nil
     let windows: [QuotaWindow]?
     let error: String?
     let noQuota: Bool?          // no_quota（Codex 无额度信息）
@@ -173,8 +174,14 @@ struct QuotaNode: Decodable, Identifiable {
 }
 
 enum AntigravitySamplingState: String {
-    case available, waiting, conflict, cliMissing = "cli_missing", ready
+    case available, waiting, expired, conflict, cliMissing = "cli_missing", ready
     var messageKey: String { "quota.ag." + rawValue }
+}
+
+struct UnavailableQuotaWindow: Decodable, Identifiable {
+    let id: String
+    let label: String?
+    let status: String
 }
 
 /// 上游（Codex credits / Claude extra_usage）的金额字段偶尔以字符串形式下发（如 balance "0"）。
@@ -228,6 +235,8 @@ struct QuotaAmount: Decodable, Identifiable {
 
 /// 单个限额窗口（5h / 周限额 / Sonnet / Opus …）。
 struct QuotaWindow: Decodable, Identifiable, Hashable {
+    var stale: Bool? = nil
+    var sampledAt: String? = nil
     let id: String              // five_hour / seven_day / seven_day_sonnet …
     let label: String?
     let usedPercent: Double     // used_percent（0~100，已 round 1 位）

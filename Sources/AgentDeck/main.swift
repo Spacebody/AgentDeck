@@ -1854,12 +1854,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             // 默认维度优先通用额度；仅当通用额度缺失时才回退模型专项额度。
             // max 是用户显式选择的“用量最高”，仍覆盖全部独立窗口。
-            func dimPct(_ windows: [[String: Any]], _ dim: String) -> Double? {
+            func dimWindow(_ windows: [[String: Any]], _ dim: String) -> [String: Any]? {
                 let ids = windows.map { $0["id"] as? String ?? "" }
                 let pcts = windows.map { $0["used_percent"] as? Double }
                 guard let index = QuotaWindowPolicy.preferredIndex(
                     ids: ids, usedPercents: pcts, dimension: dim) else { return nil }
-                return pcts[index]
+                return windows[index]
             }
             var full: [MBItem] = []      // 全部 tool×账号，统一进入单槽位
             for tool in AgentSettingsCatalog.ids {
@@ -1867,16 +1867,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 // accounts 列表（新后端）；缺失则回退到顶层单账号对象
                 let list = (accounts?[tool] as? [[String: Any]])
                     ?? (json[tool] as? [String: Any]).map { [$0] } ?? []
-                let multi = list.filter { ($0["windows"] as? [[String: Any]])?.isEmpty == false }.count > 1
+                let multi = list.count > 1
                 for (i, node) in list.enumerated() {
                     let windows = node["windows"] as? [[String: Any]] ?? []
+                    let colorWindow = dimWindow(windows, colorDim)
+                    func windowAlert(_ valueWindow: [String: Any]) -> NSColor? {
+                        let selected = colorWindow ?? valueWindow
+                        guard node["stale"] as? Bool != true, valueWindow["stale"] as? Bool != true,
+                              selected["stale"] as? Bool != true, let pct = selected["used_percent"] as? Double else { return nil }
+                        return alertFor(pct)
+                    }
+                    func reading(_ pct: Double, _ window: [String: Any]) -> String {
+                        (window["stale"] as? Bool == true ? "≈" : "") + String(format: "%.0f%%", pct)
+                    }
                     let alert: NSColor?
                     let value: String
                     if let choice = pinned[tool], !choice.isEmpty {
                         if let window = windows.first(where: { "pct:" + ($0["id"] as? String ?? "") == choice }),
                            let pct = window["used_percent"] as? Double {
-                            value = String(format: "%.0f%%", pct)
-                            alert = alertFor(dimPct(windows, colorDim) ?? pct)
+                            value = reading(pct, window)
+                            alert = windowAlert(window)
                         } else if let amounts = node["remaining_amounts"] as? [[String: Any]],
                                   let amount = amounts.first(where: { "amount:" + ($0["id"] as? String ?? "") == choice }),
                                   let remaining = amount["remaining"] as? Double {
@@ -1886,12 +1896,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                             value = "—"
                             alert = nil
                         }
-                    } else if let pct = dimPct(windows, valueDim) {
-                        value = String(format: "%.0f%%", pct)
-                        alert = alertFor(dimPct(windows, colorDim) ?? pct)
+                    } else if let window = dimWindow(windows, valueDim), let pct = window["used_percent"] as? Double {
+                        value = reading(pct, window)
+                        alert = windowAlert(window)
                     } else if tool == "antigravity", let amount = (node["remaining_amounts"] as? [[String: Any]])?.first,
                               let remaining = amount["remaining"] as? Double, let label = amount["label"] as? String {
                         value = "\(label.prefix(10)) \(remaining.formatted())"
+                        alert = nil
+                    } else if !(node["unavailable_windows"] as? [[String: Any]] ?? []).isEmpty {
+                        value = "—"
                         alert = nil
                     } else { continue }
                     let raw = node["account"] as? String ?? ""

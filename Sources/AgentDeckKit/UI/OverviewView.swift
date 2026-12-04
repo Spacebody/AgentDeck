@@ -207,8 +207,9 @@ struct DashboardTrend: View {
 
     static func series(hourly: [HourBucket], agents: Set<String>, end: Double) -> [(brand: Brand, values: [Double?])] {
         let start = end - 23 * 3600
+        let recorded = hourly.contains { $0.ts >= start && $0.ts < end + 3600 && $0.agRecorded != nil }
         return Brand.allCases.filter { agents.contains($0.rawValue) }.map { brand in
-            var values = Array<Double?>(repeating: brand == .antigravity ? nil : 0, count: 24)
+            var values = Array<Double?>(repeating: brand == .antigravity && !recorded ? nil : 0, count: 24)
             for bucket in hourly where bucket.ts >= start && bucket.ts < end + 3600 {
                 let index = Int((bucket.ts - start) / 3600)
                 let sample: Double?
@@ -217,7 +218,7 @@ struct DashboardTrend: View {
                 case .codex: sample = bucket.x
                 case .qoder: sample = bucket.q
                 case .qoderCn: sample = bucket.qcn
-                case .antigravity: sample = bucket.ag
+                case .antigravity: sample = recorded ? bucket.agRecorded : bucket.ag
                 }
                 if let sample { values[index] = (values[index] ?? 0) + sample }
             }

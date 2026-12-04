@@ -42,7 +42,7 @@ class MacOSBuildTests(unittest.TestCase):
             app = Path(temp)
             resources = app / "Contents/Resources"
             resources.mkdir(parents=True)
-            for name in ("agentdeckd.py", "session_performance.py", "antigravity_usage.py",
+            for name in ("agentdeckd.py", "session_performance.py", "antigravity_usage.py", "claude_status_quota.py",
                          "antigravity-hook.py", "v4_analytics.py", "v4_pricing.py", "usage_claude_codex.py",
                          "qoder_usage_provider.py", "antigravity_generations.py", "VERSION", "AgentDeck_AgentDeckKit.bundle"):
                 (resources / name).touch()

@@ -6,12 +6,27 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from concurrent.futures import ThreadPoolExecutor
 
 import antigravity_usage as usage
 
 
 class StatusLineTests(unittest.TestCase):
+    def test_noninteractive_cli_uses_only_advertised_usage_command(self):
+        complete = subprocess.CompletedProcess([], 0, stdout=b"", stderr=b"")
+        with patch.object(subprocess, "run", return_value=complete) as run:
+            self.assertEqual(usage.fetch_cli_quota("/bin/example", "/"), {})
+            self.assertEqual(run.call_count, 1)
+        help_result = subprocess.CompletedProcess([], 0, stderr=b"  usage   Show account quota usage\n", stdout=b"")
+        data = {"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"buckets":[
+            {"id":"weekly","remaining_fraction":0,"unexpected":"private"},
+            {"id":"off","disabled":True,"remaining_fraction":1}]}]}}}
+        result = subprocess.CompletedProcess([], 0, stdout=json.dumps(data).encode(), stderr=b"")
+        with patch.object(subprocess, "run", side_effect=[help_result,result]) as run:
+            self.assertEqual(usage.fetch_cli_quota("/bin/example", "/"), {"weekly":{"remaining_fraction":0}})
+            self.assertEqual(run.call_args.args[0], ["/bin/example","usage","--json"])
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -54,6 +69,8 @@ class StatusLineTests(unittest.TestCase):
         self.assertEqual(seen["gemini-weekly"]["remaining_fraction"], 0)
         self.assertEqual(set(self.read(160)["quota"]), {"gemini-weekly"})
         self.assertEqual(self.read(180)["quota"], {})
+        self.assertEqual(self.read(180)["expired_at_sample"], 60)
+        self.assertNotIn("expired_at_sample", self.read(160))
         self.record(181, quota={"new": dict(remaining_amount=7)})
         self.record(70, quota=quota)
         self.assertEqual(set(self.read(181)["quota"]), {"new"})

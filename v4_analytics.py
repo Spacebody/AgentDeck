@@ -492,6 +492,22 @@ class AnalyticsStore:
     def query(self, params):
         return self._query(params, False)
 
+    def antigravity_recorded_hours(self, start, end):
+        try:
+            with closing(sqlite3.connect(self.path.absolute().as_uri()+"?mode=ro",
+                                         uri=True, timeout=0.25)) as db:
+                db.execute("BEGIN")
+                if db.execute("PRAGMA user_version").fetchone()[0] != PARSER_REVISION:
+                    return []
+                return db.execute("""SELECT CAST(ts / 3600 AS INTEGER) * 3600,
+                    SUM(json_extract(body,'$.tokens_total')) FROM facts WHERE ts>=? AND ts<?
+                    AND json_extract(body,'$.agent')='antigravity'
+                    AND json_extract(body,'$.basis')='recorded' AND json_extract(body,'$.kind')='call'
+                    GROUP BY 1 HAVING SUM(json_extract(body,'$.tokens_total')) IS NOT NULL""",
+                    (start,end)).fetchall()
+        except sqlite3.OperationalError:
+            return []
+
     def export_csv(self, params):
         return self._query(params, True)
 

@@ -37,6 +37,7 @@ struct HourBucket: Decodable {
     let q: Double?
     var qcn: Double? = nil
     var ag: Double? = nil
+    var agRecorded: Double? = nil
 }
 struct ProjectUsage: Decodable {
     let name: String

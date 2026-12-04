@@ -224,6 +224,7 @@ DEFAULT_SETTINGS = {
     "show_codex": True,        # 面板展示 Codex 板块（只用 Claude 的用户可关）
     "show_qoder": True,        # 面板展示 Qoder 板块
     "show_antigravity": False, # Fresh installs are detected in get_settings.
+    "antigravity_cli_refresh": False,
     "show_qoder_cn": False,    # 面板展示 Qoder CN 板块（独立 Agent）
     "quota_auto_rotate": True, # 多 Agent/账号额度卡自动轮播
     "quota_rotate_secs": 6,    # 概览额度轮播间隔
@@ -413,7 +414,7 @@ def api_settings_save(body):
         "show_claude", "show_codex", "show_qoder", "show_qoder_cn",
         "claude_dirs", "codex_dirs", "qoder_dirs", "qoder_cn_dirs",
         "quota_interval", "menubar_claude", "menubar_codex", "menubar_qoder",
-        "menubar_qoder_cn", "menubar_antigravity", "show_antigravity",
+        "menubar_qoder_cn", "menubar_antigravity", "show_antigravity", "antigravity_cli_refresh",
         "menubar_alert_color", "menubar_value_dim", "menubar_color_dim",
         "menubar_rotate_secs",
     }
@@ -1407,11 +1408,11 @@ def _claude_quota_for(src):
         ("seven_day_oauth_apps", "周限额 · OAuth Apps"),
     ):
         node = raw.get(key)
-        if isinstance(node, dict) and node.get("utilization") is not None:
+        if isinstance(node, dict):
             windows.append({
                 "id": key,
                 "label": label,
-                "used_percent": round(float(node["utilization"]), 1),
+                "used_percent": _quota_percent(node.get("utilization")),
                 "resets_at": node.get("resets_at"),
             })
     return {"ok": True, "kind": "oauth", "windows": windows, "raw": raw,
@@ -1426,6 +1427,39 @@ def _claude_quota():
     return _claude_quota_for(srcs[0])
 
 
+def _claude_with_statusline(src, quota):
+    """Never carry CLI samples between configuration directories or override a newer OAuth read."""
+    if (quota.get("no_quota") and quota.get("kind") != "no_login") or src.get("session_only") or not src.get("path"):
+        return quota
+    import claude_status_quota
+    sample = claude_status_quota.read(Path(src["path"]), time.time())
+    if not sample:
+        return quota
+    ts, fresh = sample
+    if ts <= _timestamp_epoch(quota.get("sampled_at")):
+        return quota
+    existing = {w["id"]: w for w in quota.get("windows", [])}
+    def eligible(w):
+        old = existing.get(w["id"])
+        if not old or _window_status(old, time.time()) != "measured":
+            return True
+        if not (quota.get("stale") or old.get("stale")):
+            return False
+        # A CLI redraw isn't a server read; never regress within a known cycle.
+        return (_timestamp_epoch(old.get("resets_at")) != w["resets_at"] or
+                w["used_percent"] >= old["used_percent"])
+    fresh = [w for w in fresh if eligible(w)]
+    if not fresh:
+        return quota
+    stamp = _iso_at(ts)
+    ids = {w["id"] for w in fresh}
+    kept = [dict(w, sampled_at=w.get("sampled_at", quota.get("sampled_at")),
+                 source=w.get("source", "claude_oauth"), stale=bool(quota.get("stale") or w.get("stale")))
+            for w in quota.get("windows", []) if w["id"] not in ids]
+    return dict(quota, ok=True, no_quota=False, stale=False, error=None, sampled_at=stamp,
+                windows=[dict(w, sampled_at=stamp) for w in fresh]+kept)
+
+
 def _claude_quota_accounts(ttl=CLAUDE_QUOTA_TTL):
     """每个 Claude 账号各拉一次额度（各自缓存 + 失败降级）。ttl 即真实外部调用间隔。"""
     out = []
@@ -1435,6 +1469,7 @@ def _claude_quota_accounts(ttl=CLAUDE_QUOTA_TTL):
         # 默认账号用回稳定键 claude_quota，复用历史降级数据（不因多账号化丢失兜底）
         key = "claude_quota" if src["is_default"] else f"claude_quota_{src['id']}"
         q = _resilient(key, ttl, lambda s=src: _claude_quota_for(s))
+        q = _claude_with_statusline(src, q)
         out.append({"account_id": src["id"], "account": src["label"],
                     "is_default": src["is_default"], **q})
     return out
@@ -1496,6 +1531,47 @@ def _codex_window_id(minutes, limit_id="codex"):
     return base if limit_id == "codex" else f"{base}_{_slug(limit_id)}"
 
 
+def _quota_percent(value):
+    if isinstance(value, bool):
+        return None
+    try:
+        n = float(value)
+        return round(n, 1) if 0 <= n <= 100 else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _window_status(window, now):
+    reset = _timestamp_epoch(window.get("resets_at"))
+    if reset > 0 and reset <= now:
+        return "expired"
+    if _quota_percent(window.get("used_percent")) is None:
+        return "unknown"
+    return "measured"
+
+
+def _quota_view(node, source, now):
+    """Project a cached observation without changing its sampling time or the cache."""
+    if not node.get("windows"):
+        return node
+    view = dict(node, windows=[], unavailable_windows=[])
+    for window in node["windows"]:
+        w = dict(window)
+        w.setdefault("account_id", node.get("account_id", "default"))
+        w.setdefault("source", node.get("source") or source)
+        w.setdefault("sampled_at", node.get("sampled_at"))
+        sampled = _timestamp_epoch(w.get("sampled_at"))
+        max_age = CODEX_STALE_SECS if source.startswith("codex") else 7200
+        w["stale"] = bool(w.get("stale") or node.get("stale") or not sampled or now - sampled > max_age)
+        status = _window_status(w, now)
+        if status == "measured":
+            view["windows"].append(w)
+        else:
+            w.pop("used_percent", None)
+            view["unavailable_windows"].append(dict(w, status=status))
+    return view
+
+
 def _codex_window(node, limit_id="codex", limit_name="", secondary=False,
                   camel_case=False):
     if not isinstance(node, dict):
@@ -1505,16 +1581,16 @@ def _codex_window(node, limit_id="codex", limit_name="", secondary=False,
     reset_key = "resetsAt" if camel_case else "resets_at"
     try:
         mins = int(node.get(mins_key) or 0)
-        pct = max(0.0, min(100.0, float(node.get(pct_key) or 0)))
-    except (TypeError, ValueError):
+        pct = _quota_percent(node.get(pct_key))
+    except (TypeError, ValueError, OverflowError):
         return None
     resets = node.get(reset_key)
     try:
         resets = float(resets) if resets is not None else None
-    except (TypeError, ValueError):
+        if resets is not None and not math.isfinite(resets):
+            resets = None
+    except (TypeError, ValueError, OverflowError):
         resets = None
-    if resets and resets < time.time():
-        pct = 0.0
     if limit_id == "codex":
         label = ("5 小时窗口" if mins == 300 else
                  "周限额" if mins >= 10000 else
@@ -1525,7 +1601,7 @@ def _codex_window(node, limit_id="codex", limit_name="", secondary=False,
     return {
         "id": _codex_window_id(mins, limit_id),
         "label": label,
-        "used_percent": round(pct, 1),
+        "used_percent": pct,
         "resets_at": resets,
     }
 
@@ -1593,14 +1669,13 @@ def _codex_quota_from_rollout_limits(rate_limits, sampled_at=None):
     credits = rate_limits.get("credits")
     return {"ok": True, "windows": windows,
             "credits": credits if isinstance(credits, dict) else None,
-            "sampled_at": sampled_at or _iso_at()}
+            "sampled_at": sampled_at}
 
 
 def _codex_quota_from_path(path, max_bytes=CODEX_ROLLOUT_TAIL_BYTES):
     """Read one bounded tail and return its newest rate-limit event."""
     try:
         lines = _tail_lines(path, max_bytes)
-        fallback = path.stat().st_mtime
     except OSError:
         return None
     for line in reversed(lines):
@@ -1614,9 +1689,12 @@ def _codex_quota_from_path(path, max_bytes=CODEX_ROLLOUT_TAIL_BYTES):
             continue
         payload = evt.get("payload")
         rate_limits = payload.get("rate_limits") if isinstance(payload, dict) else None
+        observed = _timestamp_epoch(evt.get("timestamp"))
+        if not math.isfinite(observed) or observed <= 0:
+            continue
         quota = _codex_quota_from_rollout_limits(rate_limits, evt.get("timestamp"))
         if quota:
-            return quota, _timestamp_epoch(evt.get("timestamp"), fallback)
+            return quota, observed
     return None
 
 
@@ -2183,6 +2261,10 @@ class CodexQuotaManager:
             return False
         key = self._path_key(src)
         value = copy.deepcopy(quota)
+        for window in value.get("windows", []):
+            window.setdefault("sampled_at", value.get("sampled_at") or _iso_at(observed_at))
+            window.setdefault("source", "codex_app_server" if official else "codex_rollout")
+            window.setdefault("account_id", src["id"])
         with self._lock:
             if key in self._inactive_paths:
                 return False
@@ -2221,7 +2303,7 @@ class CodexQuotaManager:
             state = copy.deepcopy(self._states.get(key))
         if state:
             quota = state["quota"]
-            if time.time() - state["observed_at"] > CODEX_STALE_SECS:
+            if state.get("error") or time.time() - state["observed_at"] > CODEX_STALE_SECS:
                 quota["stale"] = True
                 if state.get("error"):
                     quota["error"] = state["error"]
@@ -2230,9 +2312,10 @@ class CodexQuotaManager:
         quota = _resilient(
             cache_key, CODEX_QUOTA_TTL,
             lambda source=src: _codex_quota(base=source["path"]))
-        if quota.get("ok"):
-            observed = _timestamp_epoch(quota.get("sampled_at"), time.time())
-            self._apply(src, quota, observed, official=False)
+        if quota.get("ok") and not quota.get("stale"):
+            observed = _timestamp_epoch(quota.get("sampled_at"))
+            if observed > 0 and math.isfinite(observed):
+                self._apply(src, quota, observed, official=False)
         return quota
 
     def accounts(self):
@@ -2388,6 +2471,7 @@ def _claude_quota_accounts_cached():
         quota = _cached_or_last_good(key) or {
             "ok": False, "error": "Claude quota cache is warming",
         }
+        quota = _claude_with_statusline(src, quota)
         out.append({"account_id": src["id"], "account": src["label"],
                     "is_default": src["is_default"], **quota})
     return out
@@ -2661,18 +2745,18 @@ def _qoder_usage_window(window_id, label, node, expires_at=None):
     try:
         if percentage is None and used is not None and total not in (None, 0):
             percentage = float(used) / float(total) * 100
-        percentage = max(0.0, min(100.0, float(percentage)))
+        percentage = _quota_percent(percentage)
     except (TypeError, ValueError, ZeroDivisionError):
         return None
     out = {
         "id": window_id,
         "label": label,
-        "used_percent": round(percentage, 1),
+        "used_percent": percentage,
         "resets_at": expires_at,
         "bucket_kind": window_id,
     }
     for key, value in (("used", used), ("total", total), ("remaining", remaining)):
-        if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
             out[key] = value
     if isinstance(node.get("unit"), str):
         out["unit"] = node["unit"][:40]
@@ -2685,14 +2769,10 @@ def _qoder_quota_from_usage(usage, sampled_at=None):
         raise ValueError("invalid Qoder usage response")
     expires_at = _qoder_expiry(usage.get("expiresAt"))
     windows = []
-    try:
-        overall = float(usage.get("totalUsagePercentage"))
-    except (TypeError, ValueError):
-        overall = None
-    if overall is not None:
+    if "totalUsagePercentage" in usage:
         windows.append({
             "id": "total", "label": "综合额度",
-            "used_percent": round(max(0.0, min(100.0, overall)), 1),
+            "used_percent": _quota_percent(usage.get("totalUsagePercentage")),
             "resets_at": expires_at, "bucket_kind": "total",
         })
     for key, label, window_id in (
@@ -3000,6 +3080,8 @@ def _quota_timeout_accounts(provider, settings):
         error = f"{display_provider} quota refresh timed out"
         quota = dict(value, stale=True, error=error) \
             if isinstance(value, dict) else {"ok": False, "error": error}
+        if provider == "claude":
+            quota = _claude_with_statusline(source, quota)
         out.append({"account_id": source["id"], "account": source["label"],
                     "is_default": source["is_default"], **quota})
     return out
@@ -3177,25 +3259,61 @@ def api_antigravity_enable(_body):
     if state == "waiting":
         state = _antigravity_quota()["setup_state"]
         _bump_quota_revision()
-    return {"ok": state in ("waiting", "ready"), "setup_state": state}
+    return {"ok": state in ("waiting", "expired", "ready"), "setup_state": state}
+
+
+_ag_refresh_lock = threading.Lock()
+_ag_refresh_running = False
+_ag_refresh_last = -math.inf
+
+
+def _request_ag_cli_refresh(force=False):
+    global _ag_refresh_running, _ag_refresh_last
+    with _ag_refresh_lock:
+        if _ag_refresh_running or time.monotonic()-_ag_refresh_last < (30 if force else 180):
+            return
+        _ag_refresh_running, _ag_refresh_last = True, time.monotonic()
+
+    def refresh():
+        global _ag_refresh_running
+        try:
+            import antigravity_usage as adapter
+            path = next((p for p in (HOME/".local/bin/agy", Path("/opt/homebrew/bin/agy"),
+                                     Path("/usr/local/bin/agy")) if p.is_file() and os.access(p,os.X_OK)), None)
+            observed = int(time.time())
+            windows = adapter.fetch_cli_quota(path, HOME) if path else None
+            if windows and get_settings().get("antigravity_cli_refresh"):
+                adapter.record({"quota":windows}, now=observed)
+                _bump_quota_revision()
+        except (OSError, ValueError, RecursionError, subprocess.SubprocessError, sqlite3.Error):
+            pass  # Fail closed; never replace a valid callback with a failed query.
+        finally:
+            with _ag_refresh_lock:
+                _ag_refresh_running = False
+    threading.Thread(target=refresh, daemon=True, name="agentdeck-ag-usage").start()
 
 
 def _antigravity_quota():
     windows, amounts = [], []
     latest = None
-    for key, bucket in _antigravity_snapshot().get("quota", {}).items():
+    snapshot = _antigravity_snapshot()
+    for key, bucket in snapshot.get("quota", {}).items():
         observed = bucket["observed_at"]
         reset = bucket.get("reset_time")
         if reset is None and "reset_in_seconds" in bucket:
             reset = observed + bucket["reset_in_seconds"]
-        window = {"id": key, "label": key, "resets_at": reset}
+        window = {"id": key, "label": key, "resets_at": reset,
+                  "sampled_at": _iso_at(observed), "account_id": "default", "source": "antigravity_cli"}
         if "remaining_fraction" in bucket:
             windows.append({**window, "used_percent": round(100 * (1 - bucket["remaining_fraction"]), 1)})
         if "remaining_amount" in bucket:
             amounts.append({**window, "remaining": bucket["remaining_amount"]})
         latest = observed if latest is None else max(latest, observed)
     if not windows and not amounts:
-        return {"ok": False, "no_quota": True, "setup_state": _ag_setup(HOME),
+        state = _ag_setup(HOME)
+        if state == "waiting" and "expired_at_sample" in snapshot:
+            state = "expired"
+        return {"ok": False, "no_quota": True, "setup_state": state,
                 "error": "No Antigravity CLI quota observation"}
     return {"ok": True, "source": "antigravity_cli", "setup_state": "ready", "windows": windows,
             "remaining_amounts": amounts, "sampled_at": _iso_at(latest)}
@@ -3251,6 +3369,11 @@ def api_quota(force=False, cache_only=False, fresh_codex=False):
         if _quota_surface_enabled(s, "qoder_cn") else []
     # 向后兼容：各顶层字段仍为「主账号」单对象；agents 是拍平 UI 的自包含契约。
     # 未发现账号时也把明确状态作为合成默认页放进 agents，避免启用的 Agent 静默消失。
+    now = time.time()
+    claude_accts = [_quota_view(n, "claude_oauth", now) for n in claude_accts]
+    codex_accts = [_quota_view(n, "codex_cache", now) for n in codex_accts]
+    qoder_accts = [_quota_view(n, "qoder_cli", now) for n in qoder_accts]
+    qoder_cn_accts = [_quota_view(n, "qoder_cn_cli", now) for n in qoder_cn_accts]
     if claude_accts:
         primary_claude = claude_accts[0]
     elif not s.get("show_claude", True):
@@ -3258,7 +3381,7 @@ def api_quota(force=False, cache_only=False, fresh_codex=False):
     elif cache_only:
         primary_claude = {"ok": False, "error": "Claude quota cache is warming"}
     else:
-        primary_claude = _resilient("claude_quota", ttl, _claude_quota)
+        primary_claude = _quota_view(_resilient("claude_quota", ttl, _claude_quota), "claude_oauth", now)
     if codex_accts:
         primary_codex = codex_accts[0]
     elif not s.get("show_codex", True):
@@ -3283,8 +3406,11 @@ def api_quota(force=False, cache_only=False, fresh_codex=False):
     def status_account(primary):
         return {"account_id": "default", "account": "默认", "is_default": True,
                 **primary}
+    if not cache_only and s.get("antigravity_cli_refresh") and _quota_surface_enabled(s, "antigravity"):
+        _request_ag_cli_refresh(force)
     ag = (_antigravity_quota() if _quota_surface_enabled(s, "antigravity")
           else {"ok": False, "hidden": True, "setup_state": _ag_setup(HOME)})
+    ag = _quota_view(ag, "antigravity_cli", now)
     ag_accounts = [status_account(ag)]
     with _quota_change:
         revision = _quota_revision
@@ -7264,8 +7390,20 @@ def _check_alerts(tool_name, windows, account_id="default", account_label="",
     with _alert_state_lock:
         for w in windows:
             key = (tool_name, account_id or "default", w.get("id") or w.get("label"))
-            pct = w.get("used_percent") or 0
+            if w.get("stale") or _window_status(w, time.time()) != "measured":
+                continue
+            if tool_name == "Codex" and w.get("sampled_at") and (
+                    time.time() - _timestamp_epoch(w["sampled_at"]) > CODEX_STALE_SECS):
+                continue
+            pct = _quota_percent(w.get("used_percent"))
             prev = _alert_state.get(key, "normal")
+            reset = _timestamp_epoch(w.get("resets_at"))
+            last_reset = 0
+            if isinstance(prev, dict):
+                last_reset = prev.get("reset", 0)
+                prev = prev.get("level", "normal")
+                if reset > last_reset > 0 and _timestamp_epoch(w.get("sampled_at")) >= last_reset:
+                    prev = "normal"
             cur = "crit" if pct >= crit_th else "warn" if pct >= warn_th else "normal"
             # 按 id 本地化窗口标签（通知用当前语言，不受采样时缓存影响）
             label = _localized_window_label(w, loc, labels)
@@ -7289,7 +7427,8 @@ def _check_alerts(tool_name, windows, account_id="default", account_label="",
                         _push_alert(tool_name, strs["reset"].format(
                             tool=display_tool, label=label, pct=pct),
                             "reset", sound, alert_key)
-                _alert_state[key] = cur
+            if cur != prev or (reset > 0 and reset != last_reset):
+                _alert_state[key] = {"level": cur, "reset": reset} if reset else cur
                 _alert_state_save()
 
 
@@ -7320,7 +7459,7 @@ def _sample_once():
         accounts = account_groups.get(key) or ([primary] if primary.get("ok") else [])
         show_account = len(accounts) > 1
         for account in accounts:
-            if account.get("ok"):
+            if account.get("ok") and not account.get("stale"):
                 _check_alerts(tool_name, account.get("windows", []),
                               str(account.get("account_id") or "default"),
                               str(account.get("account") or ""), show_account,
@@ -8009,6 +8148,11 @@ def api_usage():
                     ensure_ascii=False, separators=(",", ":")))
             except OSError:
                 pass
+
+        store = _analytics_store
+        if store is not None:
+            for ep, total in store.antigravity_recorded_hours(hour_cut, now):
+                hourly.setdefault(ep, {"c": 0, "x": 0, "q": 0})["ag_recorded"] = total
 
         ag_daily = {}
         for observation in _antigravity_snapshot().get("hourly", []):

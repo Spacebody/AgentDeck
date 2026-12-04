@@ -7,6 +7,7 @@ import os
 import re
 import sqlite3
 import stat
+import subprocess
 import sys
 import time
 from contextlib import closing
@@ -121,6 +122,33 @@ def record(payload, *, directory=None, now=None):
             db.execute("DELETE FROM hourly WHERE hour < ?", (hour - (HOURS-1)*3600,))
 
 
+def fetch_cli_quota(binary, home):
+    """Use only CLI versions advertising the non-interactive usage subcommand."""
+    def run(args):
+        return subprocess.run([str(binary), *args], cwd=home, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15, check=True)
+    help_result = run(["--help"])
+    if not re.search(rb"(?m)^\s*usage\s+Show account quota usage\s*$",
+                     help_result.stdout + help_result.stderr):
+        return {}
+    result = run(["usage", "--json"])
+    if len(result.stdout) > LIMIT:
+        return {}
+    payload = json.loads(result.stdout)
+    command = payload.get("command") if isinstance(payload, dict) else None
+    if not isinstance(command, dict) or command.get("name") != "usage" or payload.get("status") != "SUCCESS":
+        return {}
+    data = command.get("data")
+    groups = data.get("groups") if isinstance(data, dict) else None
+    items = {}
+    for group in groups if isinstance(groups, list) else ():
+        buckets = group.get("buckets") if isinstance(group, dict) else None
+        for bucket in buckets if isinstance(buckets, list) else ():
+            if isinstance(bucket, dict) and isinstance(bucket.get("id"), str):
+                items[bucket["id"]] = bucket
+    return _quotas(items)
+
+
 def read_usage(*, directory=None, now=None):
     """Return the latest unexpired quota observations and observed hourly increases."""
     now = time.time() if now is None else now
@@ -136,6 +164,7 @@ def read_usage(*, directory=None, now=None):
                     items = None
                 if isinstance(items, dict):
                     quota = _quotas(items)
+            had_windows = bool(quota)
             for key, row in list(quota.items()):
                 row["observed_at"] = snap[1]
                 deadlines = [_epoch(row.get("reset_time"))]
@@ -148,7 +177,10 @@ def read_usage(*, directory=None, now=None):
                       db.execute("SELECT hour,i,o FROM hourly WHERE hour BETWEEN ? AND ? ORDER BY hour",
                                  (hour - (HOURS-1)*3600, hour))
                       if _integer(h) and h % 3600 == 0 and _integer(i) and _integer(o)]
-            return {"quota": quota, "hourly": hourly}
+            result = {"quota": quota, "hourly": hourly}
+            if had_windows and not quota:
+                result["expired_at_sample"] = snap[1]
+            return result
     except (OSError, sqlite3.Error, ValueError):
         return {"quota": {}, "hourly": []}
 

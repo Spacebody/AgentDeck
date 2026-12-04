@@ -166,6 +166,16 @@ struct QuotaAmountRows: View {
     }
 }
 
+struct UnavailableQuotaRows: View {
+    let node: QuotaNode
+    var body: some View {
+        ForEach(node.unavailableWindows ?? []) { window in
+            Text((window.label ?? window.id) + " · " + L(window.status == "expired" ? "quota.nextCycle" : "quota.unknownValue"))
+                .font(.caption).foregroundStyle(Theme.ink3)
+        }
+    }
+}
+
 struct DashboardQuota: View {
     @ObservedObject private var palette = AgentColors.shared
     let brand: Brand
@@ -202,12 +212,17 @@ struct DashboardQuota: View {
                     if !compact, let date = window.resetsAt?.date {
                         Text(Fmt.countdown(date)).font(.system(size: 10)).foregroundStyle(Theme.ink3)
                     }
+                    if let stamp = window.sampledAt, stamp != node.sampledAt, let date = Fmt.parseISO(stamp) {
+                        Text(L("quota.sampledAt", ["time": Fmt.relative(date)]))
+                            .font(.caption).foregroundStyle(Theme.ink3)
+                    }
                 }
             }
+            UnavailableQuotaRows(node: node)
             QuotaAmountRows(amounts: node.remainingAmounts ?? [])
             if brand == .antigravity, node.hidden != true, let state = node.samplingSetup, state != .ready {
                 AntigravitySamplingView(state: state)
-            } else if node.displayWindows.isEmpty && (node.remainingAmounts ?? []).isEmpty {
+            } else if node.displayWindows.isEmpty && (node.remainingAmounts ?? []).isEmpty && (node.unavailableWindows ?? []).isEmpty {
                 Text(L(node.hidden == true ? "quota.loading" : node.noQuota == true ? (brand == .antigravity ? "quota.noAntigravitySample" : "quota.noQuota") : node.ok == true ? "quota.noOther" : "quota.fetchFailed"))
                     .font(.system(size: 11)).foregroundStyle(Theme.ink3)
                 if node.hidden != true, !(brand == .antigravity && node.noQuota == true), let error = node.error, !error.isEmpty {

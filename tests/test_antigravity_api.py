@@ -139,9 +139,11 @@ class AntigravityAPITests(unittest.TestCase):
         account = q["accounts"]["antigravity"][0]
         self.assertEqual(q["agents"][-1]["accounts"], [account])
         self.assertEqual(account["windows"], [{"id": "model", "label": "model",
-                         "used_percent": 0, "resets_at": now-1+3600}])
+                         "used_percent": 0, "resets_at": now-1+3600, "account_id": "default",
+                         "source": "antigravity_cli", "sampled_at": account["sampled_at"], "stale": False}])
         self.assertEqual(account["remaining_amounts"], [{"id": "credits", "label": "credits",
-                         "remaining": 0, "resets_at": None}])
+                         "remaining": 0, "resets_at": None, "sampled_at": account["sampled_at"],
+                         "account_id": "default", "source": "antigravity_cli"}])
         self.assertNotIn(payload["email"], json.dumps(q))
         baseline = d.api_usage()
         self.assertEqual(baseline["antigravity_daily"], {})

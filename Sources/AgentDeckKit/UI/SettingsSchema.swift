@@ -42,7 +42,7 @@ enum SettingValueKind { case bool, int, string }
 enum SettingsSchema {
     /// 键 → 值类型（解析 /api/settings 时按此映射，避开 JSON Bool/Int 歧义）。
     static var valueKinds: [String: SettingValueKind] {
-        var m: [String: SettingValueKind] = [:]
+        var m: [String: SettingValueKind] = ["antigravity_cli_refresh": .bool]
         for agent in AgentSettingsCatalog.all {
             m[agent.showKey] = .bool
             m[agent.menubarKey] = .bool

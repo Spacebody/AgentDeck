@@ -2681,6 +2681,9 @@ for (const [locale, five, weekly] of [
             self.assertEqual([w["id"] for w in windows],
                              ["seven_day", "seven_day_codex-bengalfox"])
             self.assertEqual(windows[0]["used_percent"], 41)
+            self.assertEqual(windows[1]["sampled_at"], official["sampled_at"])
+            self.assertEqual(windows[1]["source"], "codex_app_server")
+            self.assertEqual(windows[0]["source"], "codex_rollout")
         finally:
             manager.stop()
 
@@ -2807,6 +2810,12 @@ class QuotaSamplingTests(unittest.TestCase):
             with mock.patch.object(daemon, "get_settings", return_value=settings), \
                     mock.patch.object(daemon, "_push_alert") as push, \
                     mock.patch.object(daemon, "_alert_state_save"):
+                for bad in (dict(window[0], used_percent=None),
+                            dict(window[0], resets_at=time.time()-1),
+                            dict(window[0], sampled_at=daemon._iso_at(time.time()-600))):
+                    daemon._check_alerts("Codex", [bad], allow_reset=True)
+                self.assertEqual(daemon._alert_state[key], "warn")
+                push.assert_not_called()
                 daemon._check_alerts("Codex", window, allow_reset=False)
                 self.assertEqual(daemon._alert_state[key], "warn")
                 push.assert_not_called()
@@ -2816,6 +2825,32 @@ class QuotaSamplingTests(unittest.TestCase):
                 self.assertEqual(push.call_args.args[2], "reset")
         finally:
             daemon._alert_state = previous
+
+    def test_quota_projection_keeps_zero_unknown_and_expired_distinct(self):
+        for pct in (None, True, -1, 101, "NaN", "inf"):
+            window = daemon._codex_window({"used_percent": pct, "window_minutes": 300})
+            node = {"windows": [window]}
+            result = daemon._quota_view(node, "codex_rollout", 100)
+            self.assertEqual(result["windows"], [])
+            self.assertEqual(result["unavailable_windows"][0]["status"], "unknown")
+            self.assertNotIn("used_percent", result["unavailable_windows"][0])
+        window = daemon._codex_window({"used_percent": 0, "resets_at": 100})
+        node = {"windows": [window]}
+        self.assertEqual(daemon._quota_view(node, "codex_rollout", 99)["windows"][0]["used_percent"], 0)
+        self.assertEqual(daemon._quota_view(node, "codex_rollout", 100)["unavailable_windows"][0]["status"], "expired")
+        self.assertEqual(window["used_percent"], 0)
+
+    def test_codex_critical_alert_rearms_on_confirmed_new_cycle(self):
+        now = time.time()
+        key = ("Codex", "default", "seven_day")
+        sample = {"id": "seven_day", "used_percent": 99,
+                  "sampled_at": daemon._iso_at(now), "resets_at": now + 86400}
+        with mock.patch.object(daemon, "_alert_state", {key: {"level": "crit", "reset": now-1}}), \
+                mock.patch.object(daemon, "get_settings", return_value=dict(daemon.DEFAULT_SETTINGS, notify_enabled=True)), \
+                mock.patch.object(daemon, "_push_alert") as push, mock.patch.object(daemon, "_alert_state_save"):
+            daemon._check_alerts("Codex", [sample])
+            daemon._check_alerts("Codex", [sample])
+            self.assertEqual([call.args[2] for call in push.call_args_list], ["crit"])
 
     def test_unofficial_snapshot_cannot_downgrade_critical_alert(self):
         key = ("Codex", "default", "seven_day")
@@ -3813,7 +3848,10 @@ class QoderSupportTests(unittest.TestCase):
                                   return_value=[account]) as qoder_accounts:
             quota = daemon.api_quota(cache_only=True)
 
-        self.assertEqual(quota["accounts"]["qoder"], [account])
+        n, = quota["accounts"]["qoder"]
+        self.assertEqual(n, quota["qoder"])
+        self.assertEqual(n["windows"], [dict(account["windows"][0], account_id="default",
+                                             source="qoder_cli", sampled_at=None, stale=True)])
         self.assertTrue(next(agent for agent in quota["agents"]
                              if agent["id"] == "qoder")["hidden"])
         qoder_accounts.assert_called_once()
