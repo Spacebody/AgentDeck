@@ -67,27 +67,38 @@ final class PanelInputTests: XCTestCase {
         window.orderBack(nil)
         defer { window.orderOut(nil) }
         let output = ProcessInfo.processInfo.environment["AD_ACTIVITY_FRAMES"]
-        var colors: [Double] = []
-        for frame in 0..<9 {
+        func lamp(in view: NSView) -> ActivityLampView? {
+            if let lamp = view as? ActivityLampView { return lamp }
+            for child in view.subviews {
+                if let match = lamp(in: child) { return match }
+            }
+            return nil
+        }
+        var brightness: [Float] = []
+        for frame in 0..<16 {
+            if frame == 5 { host.rootView = view }
+            if frame == 10 {
+                window.contentView = nil
+                window.contentView = host
+            }
             RunLoop.current.run(until: Date().addingTimeInterval(0.12))
             host.layoutSubtreeIfNeeded()
-            let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
-            host.cacheDisplay(in: host.bounds, to: bitmap)
-            // Isolate the teal lamp from the neutral text and background.
-            var intensity = 0.0
-            for y in 0..<bitmap.pixelsHigh {
-                for x in 0..<(bitmap.pixelsWide / 2) {
-                    guard let c = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
-                    intensity = max(intensity, Double(c.greenComponent - c.redComponent))
-                }
-            }
-            colors.append(intensity)
+            // cacheDisplay snapshots model values, not Core Animation's in-flight opacity.
+            let lampView = try XCTUnwrap(lamp(in: host))
+            let presented = try XCTUnwrap(lampView.dot.presentation())
+            XCTAssertEqual(presented.frame, lampView.bounds)
+            XCTAssertEqual(lampView.convert(presented.frame, to: host).midY, host.bounds.midY, accuracy: 0.5)
+            brightness.append(presented.opacity)
             if let output {
+                let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+                host.cacheDisplay(in: host.bounds, to: bitmap)
                 let path = URL(fileURLWithPath: output).appendingPathComponent("lamp-\(frame).png")
                 try bitmap.representation(using: .png, properties: [:])?.write(to: path)
             }
         }
-        XCTAssertGreaterThan((colors.max() ?? 0) - (colors.min() ?? 0), 0.05, "\(colors)")
+        for samples in [brightness.prefix(10), brightness.suffix(6)] {
+            XCTAssertGreaterThan((samples.max() ?? 0) - (samples.min() ?? 0), 0.15, "\(samples)")
+        }
     }
 
     @MainActor func testOutsideClickPassesThroughAfterBlur() throws {

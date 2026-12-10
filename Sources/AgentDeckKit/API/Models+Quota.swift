@@ -174,6 +174,7 @@ struct QuotaNode: Decodable, Identifiable {
 }
 
 enum AntigravitySamplingState: String {
+    case signIn = "sign_in"
     case available, waiting, expired, conflict, cliMissing = "cli_missing", ready
     var messageKey: String { "quota.ag." + rawValue }
 }

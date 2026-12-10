@@ -14,6 +14,8 @@ import ast
 import base64
 import binascii
 import copy
+import email.utils
+import random
 import concurrent.futures
 import hashlib
 import hmac
@@ -1395,6 +1397,7 @@ def _claude_quota_for(src):
             "User-Agent": "agentdeck/1.0",
         },
     )
+    observed = _iso_at()
     with urllib.request.urlopen(req, timeout=10) as resp:
         raw = json.loads(resp.read().decode())
 
@@ -1416,7 +1419,7 @@ def _claude_quota_for(src):
                 "resets_at": node.get("resets_at"),
             })
     return {"ok": True, "kind": "oauth", "windows": windows, "raw": raw,
-            "sampled_at": _iso_at()}
+            "sampled_at": observed}
 
 
 def _claude_quota():
@@ -1443,11 +1446,10 @@ def _claude_with_statusline(src, quota):
         old = existing.get(w["id"])
         if not old or _window_status(old, time.time()) != "measured":
             return True
-        if not (quota.get("stale") or old.get("stale")):
-            return False
         # A CLI redraw isn't a server read; never regress within a known cycle.
-        return (_timestamp_epoch(old.get("resets_at")) != w["resets_at"] or
-                w["used_percent"] >= old["used_percent"])
+        reset = _timestamp_epoch(old.get("resets_at"))
+        return (w["resets_at"] > reset or
+                (reset == w["resets_at"] and w["used_percent"] >= old["used_percent"]))
     fresh = [w for w in fresh if eligible(w)]
     if not fresh:
         return quota
@@ -1466,9 +1468,18 @@ def _claude_quota_accounts(ttl=CLAUDE_QUOTA_TTL):
     for src in claude_sources():
         if src.get("session_only"):
             continue          # IDE 注入的会话源（如 Xcode），非计费账号，不拉额度
-        # 默认账号用回稳定键 claude_quota，复用历史降级数据（不因多账号化丢失兜底）
-        key = "claude_quota" if src["is_default"] else f"claude_quota_{src['id']}"
-        q = _resilient(key, ttl, lambda s=src: _claude_quota_for(s))
+        key = _source_quota_key("claude", src)
+        previous = _cached_or_last_good(key) or {}
+        local = _claude_with_statusline(src, previous)
+        local_ids = {w["id"] for w in local.get("windows", [])
+                     if w.get("source") == "claude_statusline"}
+        # A single-window callback must not starve the other subscription windows.
+        if ({"five_hour", "seven_day"} <= local_ids and
+                (not previous or time.time() - _timestamp_epoch(previous.get("sampled_at")) < 3600)):
+            q = local
+        else:
+            ttl_for_source = _adaptive_ttl(key, "claude", ttl)
+            q = _resilient(key, ttl_for_source, lambda s=src: _claude_quota_for(s))
         q = _claude_with_statusline(src, q)
         out.append({"account_id": src["id"], "account": src["label"],
                     "is_default": src["is_default"], **q})
@@ -1561,7 +1572,7 @@ def _quota_view(node, source, now):
         w.setdefault("source", node.get("source") or source)
         w.setdefault("sampled_at", node.get("sampled_at"))
         sampled = _timestamp_epoch(w.get("sampled_at"))
-        max_age = CODEX_STALE_SECS if source.startswith("codex") else 7200
+        max_age = _codex_max_age() if source.startswith("codex") else 7200
         w["stale"] = bool(w.get("stale") or node.get("stale") or not sampled or now - sampled > max_age)
         status = _window_status(w, now)
         if status == "measured":
@@ -2007,7 +2018,7 @@ class CodexQuotaManager:
 
     @staticmethod
     def _cache_key(src):
-        return "codex_quota" if src["is_default"] else f"codex_quota_{src['id']}"
+        return _source_quota_key("codex", src)
 
     def start(self):
         with self._lock:
@@ -2059,7 +2070,7 @@ class CodexQuotaManager:
 
     def _periodic_loop(self):
         while not self._stop.wait(CODEX_RECONCILE_SECS):
-            self.request_reconcile()
+            self.ensure_fresh(CODEX_RECONCILE_SECS)
 
     def _sources(self):
         return [src for src in codex_sources() if not src.get("session_only")]
@@ -2110,7 +2121,9 @@ class CodexQuotaManager:
 
     def _refresh_source_official(self, src):
         try:
-            result, observed_at = self._client_for(src).read_rate_limits_observed()
+            result, observed_at = _quota_schedule.call(
+                self._cache_key(src) + ":official",
+                lambda: self._client_for(src).read_rate_limits_observed())
             quota = _codex_quota_from_app_server(result, _iso_at(observed_at))
             if not quota.get("ok"):
                 self._record_error(
@@ -2124,11 +2137,19 @@ class CodexQuotaManager:
             self._record_error(src, exc)
             return False
 
-    def _refresh_all_locked(self):
+    def _due(self, src, max_age, now):
+        state = self._states.get(self._path_key(src), {})
+        last = state.get("official_at") or 0
+        return now - last >= max_age or _reset_due(state.get("quota", {}), last, now)
+
+    def _refresh_all_locked(self, max_age=None):
         """Refresh every active Codex source while the caller owns _refresh_gate."""
         sources = self._sources() \
             if _quota_surface_enabled(get_settings(), "codex") else []
         self._prune_inactive(sources)
+        if max_age is not None:
+            with self._lock:
+                sources = [s for s in sources if self._due(s, max_age, time.time())]
         if not sources:
             return True
         futures = [self._executor.submit(self._refresh_source_official, src)
@@ -2139,27 +2160,28 @@ class CodexQuotaManager:
         results = [f.result() for f in done if not f.cancelled()]
         return len(results) == len(sources) and all(results)
 
-    def _run_refresh_locked(self):
+    def _run_refresh_locked(self, max_age=None):
         if self._stop.is_set():
             return False
         success = False
         try:
-            success = self._refresh_all_locked()
+            success = self._refresh_all_locked() if max_age is None else self._refresh_all_locked(max_age)
             return success
         finally:
             with self._lock:
-                self._last_refresh_completed_at = time.monotonic()
-                self._last_refresh_success = bool(success)
+                if max_age is None:
+                    self._last_refresh_completed_at = time.monotonic()
+                    self._last_refresh_success = bool(success)
 
-    def refresh_all_sync(self, skip_if_busy=False):
+    def refresh_all_sync(self, skip_if_busy=False, max_age=None):
         if not self._refresh_gate.acquire(blocking=not skip_if_busy):
             return False
         try:
-            return self._run_refresh_locked()
+            return self._run_refresh_locked(max_age)
         finally:
             self._refresh_gate.release()
 
-    def request_reconcile(self):
+    def request_reconcile(self, max_age=None):
         with self._lock:
             if not self._started or self._stop.is_set() or self._reconcile_pending:
                 return
@@ -2167,7 +2189,7 @@ class CodexQuotaManager:
 
         def run():
             try:
-                self.refresh_all_sync()
+                self.refresh_all_sync(max_age=max_age)
             finally:
                 with self._lock:
                     self._reconcile_pending = False
@@ -2176,14 +2198,16 @@ class CodexQuotaManager:
                          name="agentdeck-codex-quota-batch").start()
 
     def ensure_fresh(self, max_age=CODEX_OPEN_STALE_SECS):
+        if not _quota_surface_enabled(get_settings(), "codex"):
+            return
         now = time.time()
+        if max_age == CODEX_RECONCILE_SECS:
+            max_age = _quota_schedule.interval("codex")
         with self._lock:
             sources = self._sources()
-            due = any(
-                now - (self._states.get(self._path_key(src), {}).get("official_at") or 0)
-                > max_age for src in sources)
+            due = any(self._due(src, max_age, now) for src in sources)
         if due:
-            self.request_reconcile()
+            self.request_reconcile(max_age)
 
     def force_refresh(self, timeout=110):
         """Run or join one forced refresh, with a total wait deadline.
@@ -2232,11 +2256,7 @@ class CodexQuotaManager:
                 found = _codex_quota_from_path(path) if path else None
                 if found and src:
                     self._apply(src, found[0], found[1], official=False)
-                    self.ensure_fresh(CODEX_RECONCILE_SECS)
-                elif src:
-                    self._refresh_source_official(src)
-                else:
-                    self.request_reconcile()
+                _queue_quota_check("codex")
             finally:
                 with self._lock:
                     self._pending_threads.pop(thread_id, None)
@@ -2303,11 +2323,11 @@ class CodexQuotaManager:
             state = copy.deepcopy(self._states.get(key))
         if state:
             quota = state["quota"]
-            if state.get("error") or time.time() - state["observed_at"] > CODEX_STALE_SECS:
+            if state.get("error") or time.time() - state["observed_at"] > _codex_max_age():
                 quota["stale"] = True
                 if state.get("error"):
                     quota["error"] = state["error"]
-            return quota
+            return _cooldown_view(self._cache_key(src) + ":official", quota)
         cache_key = self._cache_key(src)
         quota = _resilient(
             cache_key, CODEX_QUOTA_TTL,
@@ -2316,7 +2336,7 @@ class CodexQuotaManager:
             observed = _timestamp_epoch(quota.get("sampled_at"))
             if observed > 0 and math.isfinite(observed):
                 self._apply(src, quota, observed, official=False)
-        return quota
+        return _cooldown_view(cache_key + ":official", quota)
 
     def accounts(self):
         out = []
@@ -2355,7 +2375,9 @@ def _remember_last_good(key, value):
         return
     _ensure_last_good_loaded()
     with _last_good_lock:
-        if _last_good.get(key) == value:
+        prior = _last_good.get(key)
+        if prior == value or (isinstance(prior, dict) and
+                _timestamp_epoch(prior.get("sampled_at")) > _timestamp_epoch(value.get("sampled_at"))):
             return
         _last_good[key] = copy.deepcopy(value)
         try:
@@ -2368,19 +2390,194 @@ def _remember_last_good(key, value):
 def _cached_or_last_good(key):
     with _cache_lock:
         hit = _ttl_cache.get(key)
-        if hit and isinstance(hit[1], dict):
-            return copy.deepcopy(hit[1])
-    _ensure_last_good_loaded()
-    with _last_good_lock:
-        value = _last_good.get(key)
-        return copy.deepcopy(value) if isinstance(value, dict) else None
+        value = copy.deepcopy(hit[1]) if hit and isinstance(hit[1], dict) else None
+    if value is None:
+        _ensure_last_good_loaded()
+        with _last_good_lock:
+            value = copy.deepcopy(_last_good.get(key))
+    return _cooldown_view(key, value)
+
+
+class _QuotaCooldown(Exception):
+    pass
+
+
+class _QuotaSchedule:
+    """Rate limits survive cache eviction. No provider response or credential on disk."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.path = None
+        self.entries = {}
+        self.activity = {}
+        self.pending = set()
+        self.started = time.monotonic()
+
+    def active(self, provider):
+        with self.lock:
+            self.activity[provider] = time.monotonic()
+
+    def interval(self, provider, minimum=180):
+        with self.lock:
+            last = self.activity.get(provider)
+        age = time.monotonic() - (self.started if last is None else last)
+        return max(minimum, 180 if last is not None and age < 300 else
+                   900 if age < 1800 else 3600)
+
+    def _load(self):
+        path = DATA_DIR / "quota-cooldowns.json"
+        if self.path == path:
+            return
+        self.path, self.entries = path, {}
+        try:
+            for key, entry in json.loads(path.read_text()).items():
+                if (isinstance(entry, list) and len(entry) == 2 and
+                        isinstance(entry[0], int) and 1 <= entry[0] <= 5 and
+                        isinstance(entry[1], (int, float)) and math.isfinite(entry[1])
+                        and entry[1] > time.time() - 86400):
+                    self.entries[key] = entry
+        except (OSError, ValueError, AttributeError, OverflowError, RecursionError):
+            pass
+
+    def _save(self):
+        try:
+            _atomic_write_text(self.path, json.dumps(self.entries), 0o600)
+        except OSError:
+            pass  # Still enforce the in-memory deadline.
+
+    def deadline(self, key):
+        digest = hashlib.sha256(key.encode()).hexdigest()
+        with self.lock:
+            self._load()
+            return self.entries.get(digest, (0, 0))[1]
+
+    def call(self, key, fn):
+        # Called inside the provider's single-flight gate, never hold lock during I/O.
+        digest = hashlib.sha256(key.encode()).hexdigest()
+        with self.lock:
+            self._load()
+            count, until = self.entries.get(digest, (0, 0))
+            if time.time() < until:
+                raise _QuotaCooldown("429 quota cooldown")
+        try:
+            result = fn()
+        except Exception as exc:
+            if not _rate_limited(exc):
+                raise
+            now = time.time()
+            delay = _retry_delay(exc, now, count)
+            with self.lock:
+                self.entries[digest] = [min(5, count + 1), now + delay]
+                self._save()
+            raise
+        if count:
+            with self.lock:
+                self.entries.pop(digest, None)
+                self._save()
+        return result
+
+
+def _rate_limited(exc):
+    if getattr(exc, "code", None) == 429:
+        return True
+    message = str(exc)
+    if isinstance(exc, subprocess.CalledProcessError):
+        message = str((exc.stderr or b"")[:2048]) + str((exc.stdout or b"")[:2048])
+    return bool(re.search(r"(?<!\d)429(?!\d)|too many requests|rate[ _-]?limit(?:ed| exceeded|_exceeded)", message, re.I))
+
+
+def _retry_delay(exc, now, count):
+    raw = (getattr(exc, "headers", None) or {}).get("Retry-After")
+    if raw:
+        try:
+            delay = float(raw) if raw.strip().isdigit() else email.utils.parsedate_to_datetime(raw).timestamp() - now
+            if math.isfinite(delay) and delay > 0:
+                return delay
+        except (ValueError, TypeError, OverflowError, OSError):
+            pass
+    return min(3600, 300 * 2 ** count) + random.uniform(0, 15)
+
+
+_quota_schedule = _QuotaSchedule()
+
+
+def _codex_max_age():
+    # Keep the original observation time visible; tolerate one scheduling tick.
+    return max(CODEX_STALE_SECS, _quota_schedule.interval("codex") + CODEX_RECONCILE_SECS)
+
+
+def _cooldown_view(key, value):
+    until = _quota_schedule.deadline(key)
+    if until > time.time():
+        return dict(value or {"ok": False}, stale=True, error="429 quota cooldown",
+                    retry_at=until)
+    return value
+
+
+def _queue_quota_check(provider):
+    """Coalesce completion bursts; a turn never overrides a retry deadline."""
+    shutdown = _daemon_shutdown_requested
+    if shutdown is None or shutdown.is_set():
+        return
+    schedule = _quota_schedule
+    schedule.active(provider)
+    with schedule.lock:
+        if provider in schedule.pending:
+            return
+        schedule.pending.add(provider)
+
+    def check():
+        try:
+            settings = get_settings()
+            if shutdown.is_set() or not _quota_surface_enabled(settings, provider):
+                return
+            if provider == "codex":
+                _codex_quota_manager.ensure_fresh(CODEX_RECONCILE_SECS)
+            elif provider == "antigravity":
+                if settings.get("antigravity_cli_refresh"):
+                    _request_ag_cli_refresh(False, _antigravity_quota())
+            else:
+                ttl = settings.get("quota_interval", CLAUDE_QUOTA_TTL)
+                if provider == "claude":
+                    _claude_quota_accounts(ttl)
+                else:
+                    _qoder_quota_accounts(ttl, provider=provider)
+                _bump_quota_revision()
+        finally:
+            with schedule.lock:
+                schedule.pending.discard(provider)
+
+    timer = threading.Timer(3, check)
+    timer.daemon = True
+    timer.start()
+
+
+def _reset_due(quota, sampled, now):
+    return any(sampled < _timestamp_epoch(w.get("resets_at")) <= now - 5
+               for w in quota.get("windows", []))
+
+
+def _adaptive_ttl(key, provider, configured):
+    # Re-evaluate at read time so an idle cache cannot mask resumed activity.
+    minimum = 300 if configured == DEFAULT_SETTINGS["quota_interval"] else configured
+    ttl = _quota_schedule.interval(provider, minimum)
+    now = time.time()
+    with _cache_lock:
+        hit = _ttl_cache.get(key)
+        if hit and hit[1].get("ok") and not hit[1].get("stale"):
+            sampled = _timestamp_epoch(hit[1].get("sampled_at"))
+            if 0 < sampled <= now:
+                if now - sampled >= ttl or _reset_due(hit[1], sampled, now):
+                    _ttl_cache.pop(key, None)
+                else:
+                    _ttl_cache[key] = (sampled + ttl, hit[1])
+    return configured
 
 
 def _resilient(key, ttl, fn):
-    """失败时回退到最近一次成功值；429 限流额外退避 10 分钟。"""
+    """Keep successful samples separate from the server's retry deadline."""
     _ensure_last_good_loaded()
     try:
-        val = cached(key, ttl, fn)
+        val = cached(key, ttl, lambda: _quota_schedule.call(key, fn))
         # 只把「真正成功」的结果存为降级值：ok=False（如网关无额度 / 钥匙串抖动）
         # 不得污染兜底，否则真额度 429 时拿不回上一次的好数据
         _remember_last_good(key, val)
@@ -2391,9 +2588,9 @@ def _resilient(key, ttl, fn):
             stale = _last_good.get(key)
         out = dict(stale, stale=True, error=err) if stale \
             else {"ok": False, "error": err}
-        backoff = 600 if "429" in err else 60
-        with _cache_lock:                       # 失败结果也缓存，防止重试风暴
-            _ttl_cache[key] = (time.time() + backoff, out)
+        if not _rate_limited(exc):
+            with _cache_lock:
+                _ttl_cache[key] = (time.time() + 60, out)
         return out
 
 
@@ -2467,7 +2664,7 @@ def _claude_quota_accounts_cached():
     for src in claude_sources():
         if src.get("session_only"):
             continue
-        key = "claude_quota" if src["is_default"] else f"claude_quota_{src['id']}"
+        key = _source_quota_key("claude", src)
         quota = _cached_or_last_good(key) or {
             "ok": False, "error": "Claude quota cache is warming",
         }
@@ -2854,6 +3051,8 @@ def _qoder_cli_quota_for(src, timeout=10):
             usage = result["usage"]
             break
     if usage is None:
+        if error_code and _rate_limited(RuntimeError(error_code)):
+            raise RuntimeError(f"{cli_name} 429 rate limited")
         if error_code == "authentication_failed":
             return {"ok": False, "no_quota": True, "source": source_name,
                     "error": f"{cli_name} account is not logged in"}
@@ -2894,6 +3093,8 @@ def _qoder_quota_for(src):
 
 def _qoder_cached_snapshot(key):
     """Return an unexpired result, or explicitly mark persisted last-good stale."""
+    if _quota_schedule.deadline(key) > time.time():
+        return _cached_or_last_good(key)
     now = time.time()
     with _cache_lock:
         hit = _ttl_cache.get(key)
@@ -2908,11 +3109,14 @@ def _qoder_cached_snapshot(key):
                     error="Qoder quota cache is stale")
 
 
-def _qoder_quota_cache_key(provider, source):
-    """Bind CLI quota caches to the provider and canonical config directory."""
+def _source_quota_key(provider, source):
+    """Bind quota snapshots and throttling to a provider and canonical config directory."""
     path = os.path.realpath(os.path.expanduser(str(source.get("path") or "")))
     digest = hashlib.sha256(os.fsencode(path)).hexdigest()[:12]
-    return f"{provider}_quota_{_slug(source.get('id') or 'default')}_{digest}"
+    return f"{provider}_quota_{digest}"
+
+
+_qoder_quota_cache_key = _source_quota_key
 
 
 def _qoder_select_quota(app_quota, cli_quota):
@@ -2957,7 +3161,7 @@ def _qoder_resilient(key, ttl, fn, deadline):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise QoderAppUnavailable("Qoder quota refresh timed out")
-        value = fn(remaining)
+        value = _quota_schedule.call(key, lambda: fn(remaining))
         with _cache_lock:
             _ttl_cache[key] = (time.time() + ttl, value)
         _remember_last_good(key, value)
@@ -2968,8 +3172,9 @@ def _qoder_resilient(key, ttl, fn, deadline):
             stale = copy.deepcopy(_last_good.get(key))
         out = dict(stale, stale=True, error=err) if isinstance(stale, dict) \
             else {"ok": False, "error": err}
-        with _cache_lock:
-            _ttl_cache[key] = (time.time() + 60, out)
+        if not _rate_limited(exc):
+            with _cache_lock:
+                _ttl_cache[key] = (time.time() + 60, out)
         return out
     finally:
         lock.release()
@@ -3004,7 +3209,7 @@ def _qoder_quota_accounts(ttl=QODER_QUOTA_TTL, cache_only=False,
             if not (app_quota and app_quota.get("ok")
                     and not app_quota.get("stale")):
                 cli_quota = _qoder_resilient(
-                    key, max(1, int(ttl)),
+                    key, _adaptive_ttl(key, provider, ttl),
                     lambda remaining, source=src:
                         _qoder_cli_quota_for(
                             source, timeout=min(30.0, max(0.1, remaining))),
@@ -3053,9 +3258,7 @@ def _quota_timeout_accounts(provider, settings):
                 state = copy.deepcopy(_codex_quota_manager._states.get(path_key))
             value = state.get("quota") if isinstance(state, dict) else None
             if not isinstance(value, dict):
-                value = _cached_or_last_good(
-                    "codex_quota" if source["is_default"]
-                    else f"codex_quota_{source['id']}")
+                value = _cached_or_last_good(_source_quota_key("codex", source))
             error = "Codex quota refresh timed out"
             quota = dict(value, stale=True, error=error) \
                 if isinstance(value, dict) else {"ok": False, "error": error}
@@ -3066,8 +3269,7 @@ def _quota_timeout_accounts(provider, settings):
                         "error": "Codex quota refresh timed out"}]
     for source in _known_source_snapshots(provider, settings):
         if provider == "claude":
-            key = "claude_quota" if source["is_default"] \
-                else f"claude_quota_{source['id']}"
+            key = _source_quota_key("claude", source)
             value = _cached_or_last_good(key)
         elif provider == "qoder" and source["is_default"]:
             value = _qoder_select_quota(
@@ -3265,27 +3467,53 @@ def api_antigravity_enable(_body):
 _ag_refresh_lock = threading.Lock()
 _ag_refresh_running = False
 _ag_refresh_last = -math.inf
+_ag_sign_in_since = None
 
 
-def _request_ag_cli_refresh(force=False):
+def _request_ag_cli_refresh(force=False, snapshot=None):
     global _ag_refresh_running, _ag_refresh_last
+    snapshot = snapshot or {}
+    now = time.time()
+    if _quota_schedule.deadline("antigravity_cli") > now:
+        return
+    if not force and snapshot.get("setup_state") == "sign_in":
+        with _ag_refresh_lock:
+            if _ag_sign_in_since and now - _ag_sign_in_since < 900:
+                return
+    sampled = _timestamp_epoch(snapshot.get("sampled_at"))
+    interval = _quota_schedule.interval("antigravity")
+    reset_due = sampled < snapshot.get("last_window_reset", 0) <= now - 5
+    if not force and sampled and 0 <= now - sampled < interval and not reset_due:
+        return
     with _ag_refresh_lock:
         if _ag_refresh_running or time.monotonic()-_ag_refresh_last < (30 if force else 180):
             return
         _ag_refresh_running, _ag_refresh_last = True, time.monotonic()
 
     def refresh():
-        global _ag_refresh_running
+        global _ag_refresh_running, _ag_sign_in_since
         try:
             import antigravity_usage as adapter
             path = next((p for p in (HOME/".local/bin/agy", Path("/opt/homebrew/bin/agy"),
                                      Path("/usr/local/bin/agy")) if p.is_file() and os.access(p,os.X_OK)), None)
             observed = int(time.time())
-            windows = adapter.fetch_cli_quota(path, HOME) if path else None
-            if windows and get_settings().get("antigravity_cli_refresh"):
+            if not path:
+                return
+            windows = _quota_schedule.call("antigravity_cli", lambda: adapter.fetch_cli_quota(path, HOME))
+            settings = get_settings()
+            if windows and settings.get("antigravity_cli_refresh") and _quota_surface_enabled(settings, "antigravity"):
                 adapter.record({"quota":windows}, now=observed)
+                with _ag_refresh_lock:
+                    _ag_sign_in_since = None
                 _bump_quota_revision()
-        except (OSError, ValueError, RecursionError, subprocess.SubprocessError, sqlite3.Error):
+        except subprocess.CalledProcessError as exc:
+            if b"please sign in to view account usage" in (exc.stderr or b"").lower():
+                with _ag_refresh_lock:
+                    changed = _ag_sign_in_since is None
+                    _ag_sign_in_since = observed
+                if changed:
+                    _bump_quota_revision()
+        except (OSError, ValueError, RecursionError, subprocess.SubprocessError, sqlite3.Error, _QuotaCooldown):
             pass  # Fail closed; never replace a valid callback with a failed query.
         finally:
             with _ag_refresh_lock:
@@ -3297,6 +3525,12 @@ def _antigravity_quota():
     windows, amounts = [], []
     latest = None
     snapshot = _antigravity_snapshot()
+    with _ag_refresh_lock:
+        signed_out = _ag_sign_in_since
+    if signed_out is not None and not any(
+            row["observed_at"] > signed_out for row in snapshot.get("quota", {}).values()):
+        return {"ok": False, "no_quota": True, "setup_state": "sign_in",
+                "error": "Antigravity CLI sign-in required"}
     for key, bucket in snapshot.get("quota", {}).items():
         observed = bucket["observed_at"]
         reset = bucket.get("reset_time")
@@ -3316,7 +3550,25 @@ def _antigravity_quota():
         return {"ok": False, "no_quota": True, "setup_state": state,
                 "error": "No Antigravity CLI quota observation"}
     return {"ok": True, "source": "antigravity_cli", "setup_state": "ready", "windows": windows,
+            "last_window_reset": snapshot.get("last_window_reset", 0),
             "remaining_amounts": amounts, "sampled_at": _iso_at(latest)}
+
+
+_panel_refresh = threading.Lock()
+
+
+def _refresh_after_open():
+    if not _panel_refresh.acquire(blocking=False):
+        return
+
+    def refresh():
+        try:
+            api_quota(fresh_codex=True)
+            _bump_quota_revision()
+        finally:
+            _panel_refresh.release()
+
+    threading.Thread(target=refresh, name="agentdeck-panel-quota", daemon=True).start()
 
 
 def api_quota(force=False, cache_only=False, fresh_codex=False):
@@ -3343,9 +3595,6 @@ def api_quota(force=False, cache_only=False, fresh_codex=False):
     normal_accounts = None
     if not force and not cache_only:
         normal_accounts = _normal_quota_accounts(s, ttl, fresh_codex)
-    elif not force and _quota_surface_enabled(s, "codex"):
-        _codex_quota_manager.ensure_fresh(
-            CODEX_OPEN_STALE_SECS if fresh_codex else CODEX_RECONCILE_SECS)
 
     if _quota_surface_enabled(s, "claude"):
         if forced_claude_accts is not None:
@@ -3406,10 +3655,12 @@ def api_quota(force=False, cache_only=False, fresh_codex=False):
     def status_account(primary):
         return {"account_id": "default", "account": "默认", "is_default": True,
                 **primary}
-    if not cache_only and s.get("antigravity_cli_refresh") and _quota_surface_enabled(s, "antigravity"):
-        _request_ag_cli_refresh(force)
     ag = (_antigravity_quota() if _quota_surface_enabled(s, "antigravity")
           else {"ok": False, "hidden": True, "setup_state": _ag_setup(HOME)})
+    if not cache_only and s.get("antigravity_cli_refresh") and _quota_surface_enabled(s, "antigravity"):
+        _request_ag_cli_refresh(force, ag)
+    if s.get("antigravity_cli_refresh") and not ag.get("hidden"):
+        ag = _cooldown_view("antigravity_cli", ag)
     ag = _quota_view(ag, "antigravity_cli", now)
     ag_accounts = [status_account(ag)]
     with _quota_change:
@@ -5456,6 +5707,9 @@ def api_active():
             active.extend(dict(row) for row, _, _, _ in _ag_hook_active.values())
         _attach_active_index_metadata(active)
         active.sort(key=_active_sort_key)
+        for row in active:
+            if row.get("status") == "busy":
+                _quota_schedule.active(row["tool"])
         return {"active": active, "ts": time.time()}
     return cached("active", 3, build)
 
@@ -6942,9 +7196,19 @@ def api_event(body, *, _private_hook=False):
     # 额度实时更新与“是否展示完成弹丸”是两条独立链路。即使用户关闭完成提醒，
     # Codex notify 仍按 thread-id 精确刷新对应 rollout，不能退回 30s/10min 轮询。
     if body.get("type") == "agent-turn-complete":
+        _quota_schedule.active("codex")
         _codex_quota_manager.note_turn_complete(
             body.get("thread-id") or body.get("thread_id") or "",
             body.get("cwd") or "")
+    tp = None
+    if ag_done:
+        _queue_quota_check("antigravity")
+    elif body.get("hook_event_name") == "Stop" and not body.get("stop_hook_active"):
+        provider = "qoder" if body.get("agentdeck_tool") == "qoder" else "claude"
+        validator = _valid_qoder_transcript_path if provider == "qoder" else _valid_claude_transcript_path
+        tp = validator(body.get("transcript_path") or "", body.get("session_id") or "", body.get("cwd") or "")
+        if tp:
+            _queue_quota_check(provider)
     if not s["notify_session_done"]:
         return {"ok": True, "skipped": "disabled"}
     tool, title, project, duration, turn = None, "", "", None, ""
@@ -6964,10 +7228,6 @@ def api_event(body, *, _private_hook=False):
         sid = body.get("session_id") or ""
         cwd = body.get("cwd") or ""
         project = Path(cwd).name if cwd else ""
-        # 外部输入→文件读取的唯一路径：限定在已发现的 Claude 配置目录内，防任意文件读取
-        validator = (_valid_qoder_transcript_path if tool == "qoder"
-                     else _valid_claude_transcript_path)
-        tp = validator(body.get("transcript_path") or "", sid, cwd)
         if not tp:
             return {"ok": True, "skipped": f"invalid_{tool}_transcript"}
         # Qoder transcripts may keep cwd/session only in metadata records; path validation
@@ -8678,6 +8938,10 @@ class Handler(BaseHTTPRequestHandler):
                 fresh_codex = query.get("fresh_codex", ["0"])[0] in ("1", "true")
                 if not _local_long_poll_request(self.headers):
                     return self._send(403, {"error": "forbidden"})
+                if fresh_codex and not force and query.get("cached", ["0"])[0] not in ("1", "true"):
+                    snapshot = api_quota(cache_only=True)
+                    _refresh_after_open()
+                    return self._send(200, snapshot)
                 self._send(200, api_quota(
                     force=force,
                     cache_only=query.get("cached", ["0"])[0] in ("1", "true"),

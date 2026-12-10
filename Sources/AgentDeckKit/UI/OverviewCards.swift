@@ -82,7 +82,7 @@ struct TodayBar: View {
             + Text(Fmt.tokens(summary.totalTokens)).font(.rounded(11.5, weight: .semibold)).foregroundColor(Theme.ink)
             + Text(" tok").foregroundColor(Theme.ink2)
             + Text("  ·  ").foregroundColor(Theme.ink3)
-            + Text(summary.costUSD.map { "≈ $\(Int($0.rounded()))" } ?? L("v3.unavailable")).foregroundColor(Theme.ink2)
+            + Text(summary.costUSD.map { "$\(Int($0.rounded()))" } ?? L("v3.unavailable")).foregroundColor(Theme.ink2)
         if let d = summary.deltaPercent {
             s = s + Text("  ·  ").foregroundColor(Theme.ink3)
                 + Text("\(d >= 0 ? "↑" : "↓")\(abs(d))%")

@@ -165,12 +165,15 @@ def read_usage(*, directory=None, now=None):
                 if isinstance(items, dict):
                     quota = _quotas(items)
             had_windows = bool(quota)
+            expired = []
             for key, row in list(quota.items()):
                 row["observed_at"] = snap[1]
                 deadlines = [_epoch(row.get("reset_time"))]
                 if "reset_in_seconds" in row:
                     deadlines.append(row["observed_at"] + row["reset_in_seconds"])
-                if any(t is not None and now >= t for t in deadlines):
+                passed = [t for t in deadlines if t is not None and now >= t]
+                if passed:
+                    expired.append(min(passed))
                     del quota[key]
             hour = int(now) // 3600 * 3600
             hourly = [dict(hour=h, input_tokens=i, output_tokens=o) for h, i, o in
@@ -178,6 +181,8 @@ def read_usage(*, directory=None, now=None):
                                  (hour - (HOURS-1)*3600, hour))
                       if _integer(h) and h % 3600 == 0 and _integer(i) and _integer(o)]
             result = {"quota": quota, "hourly": hourly}
+            if expired and quota:
+                result["last_window_reset"] = max(expired)
             if had_windows and not quota:
                 result["expired_at_sample"] = snap[1]
             return result

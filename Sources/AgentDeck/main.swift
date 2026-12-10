@@ -1877,15 +1877,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                               selected["stale"] as? Bool != true, let pct = selected["used_percent"] as? Double else { return nil }
                         return alertFor(pct)
                     }
-                    func reading(_ pct: Double, _ window: [String: Any]) -> String {
-                        (window["stale"] as? Bool == true ? "≈" : "") + String(format: "%.0f%%", pct)
+                    func reading(_ pct: Double) -> String {
+                        String(format: "%.0f%%", pct)
                     }
                     let alert: NSColor?
                     let value: String
                     if let choice = pinned[tool], !choice.isEmpty {
                         if let window = windows.first(where: { "pct:" + ($0["id"] as? String ?? "") == choice }),
                            let pct = window["used_percent"] as? Double {
-                            value = reading(pct, window)
+                            value = reading(pct)
                             alert = windowAlert(window)
                         } else if let amounts = node["remaining_amounts"] as? [[String: Any]],
                                   let amount = amounts.first(where: { "amount:" + ($0["id"] as? String ?? "") == choice }),
@@ -1897,7 +1897,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                             alert = nil
                         }
                     } else if let window = dimWindow(windows, valueDim), let pct = window["used_percent"] as? Double {
-                        value = reading(pct, window)
+                        value = reading(pct)
                         alert = windowAlert(window)
                     } else if tool == "antigravity", let amount = (node["remaining_amounts"] as? [[String: Any]])?.first,
                               let remaining = amount["remaining"] as? Double, let label = amount["label"] as? String {

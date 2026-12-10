@@ -56,7 +56,7 @@ struct AnalyticsOverview<Quota: View>: View {
                             .lineLimit(1).minimumScaleFactor(0.7)
                         Text("\(L("analytics.recorded")) · \(L("v3.tokens"))").font(.caption).foregroundStyle(Theme.ink3)
                         if let cost = total?.value("api_equivalent_usd") {
-                            Text("\(L("analytics.equivalent")) · \(String(format: "≈ $%.2f", cost))")
+                            Text("\(L("analytics.equivalent")) · \(String(format: "$%.2f", cost))")
                                 .font(.caption).foregroundStyle(Theme.ink2)
                         }
                         if agents.isEmpty {

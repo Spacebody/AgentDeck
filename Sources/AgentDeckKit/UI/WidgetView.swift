@@ -49,7 +49,7 @@ struct WidgetView: View {
                     Text(Fmt.tokens(today.totalTokens)).font(.system(size: 19, weight: .semibold))
                     Text("tokens").foregroundStyle(Theme.ink3)
                     Spacer(minLength: 2)
-                    Text(today.costUSD.map { String(format: "≈ $%.2f", $0) } ?? L("v3.unavailable")).foregroundStyle(Theme.ink2)
+                    Text(today.costUSD.map { String(format: "$%.2f", $0) } ?? L("v3.unavailable")).foregroundStyle(Theme.ink2)
                 }.font(.system(size: 11)).monospacedDigit()
             }
             if showActive && !activeRows.isEmpty {

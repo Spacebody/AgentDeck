@@ -36,13 +36,73 @@ struct SessionActivityLabel: View {
 struct SessionActivityDot: View {
     let color: Color
     let size: CGFloat
+    @Environment(\.flatCard) private var flat
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        Color.clear.frame(width: size, height: size)
-            .overlay {
-                Circle().fill(color).shadow(color: color.opacity(0.65), radius: 2).pulse()
+        Group {
+            if GlassRender.useNativeEffect && !flat && !reduceMotion {
+                Lamp(color: color)
+            } else {
+                Circle().fill(color).shadow(color: color.opacity(0.65), radius: 2)
             }
-            .accessibilityHidden(true)
+        }
+        .frame(width: size, height: size)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    private struct Lamp: NSViewRepresentable {
+        let color: Color
+        func makeNSView(context: Context) -> ActivityLampView { ActivityLampView() }
+        func updateNSView(_ view: ActivityLampView, context: Context) {
+            view.setColor(NSColor(color).cgColor)
+        }
+    }
+}
+
+// Keep the repeating animation off the layout layer when rows move or resize.
+final class ActivityLampView: NSView {
+    let dot = CALayer()
+
+    func setColor(_ color: CGColor) {
+        wantsLayer = true
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if dot.superlayer == nil { layer?.addSublayer(dot) }
+        dot.backgroundColor = color
+        dot.shadowColor = color
+        dot.shadowOpacity = 0.65
+        dot.shadowRadius = 2
+        dot.shadowOffset = .zero
+        CATransaction.commit()
+        needsLayout = true
+    }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        dot.frame = bounds
+        dot.cornerRadius = bounds.width / 2
+        dot.contentsScale = window?.backingScaleFactor ?? 2
+        CATransaction.commit()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard window != nil else {
+            dot.removeAnimation(forKey: "breath")
+            return
+        }
+        let breath = CABasicAnimation(keyPath: "opacity")
+        breath.fromValue = 1
+        breath.toValue = 0.35
+        breath.duration = 0.8
+        breath.autoreverses = true
+        breath.repeatCount = .infinity
+        breath.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        dot.add(breath, forKey: "breath")
     }
 }
 
